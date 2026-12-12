@@ -2,13 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
-use maki_lua::agent_autocmd::HostEvent;
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
-    Mode, PlanTrigger, RESTORE_RUN_ID,
+    RESTORE_RUN_ID,
 };
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
@@ -75,7 +74,7 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
 }
 
 impl App {
-    fn bill(&mut self, chat_idx: usize, model: &str, usage: StoredTokenUsage) {
+    fn bill(&mut self, chat_idx: usize, model: &str, provider: &str, usage: StoredTokenUsage) {
         self.state.token_usage += TokenUsage::from(usage);
         add_cost(&mut self.state.cost, usage.cost);
         add_cost(&mut self.chats[chat_idx].cost, usage.cost);
@@ -87,7 +86,9 @@ impl App {
             &mut self.chats[chat_idx].list_cost,
             usage.subsidised_list_cost,
         );
-        self.state.session_mut().add_model_usage(model, usage);
+        self.state
+            .session_mut()
+            .add_model_usage(model, provider, usage);
     }
 
     /// Run-scoped delivery for the tab's own agent: restore snapshots go to
@@ -228,12 +229,7 @@ impl App {
             return;
         };
 
-        let plan_path = if self.state.mode == Mode::Plan {
-            self.state.plan.path()
-        } else {
-            None
-        };
-        let result = self.chats[chat_idx].handle_event(event, plan_path);
+        let result = self.chats[chat_idx].handle_event(event);
 
         if is_plugin_task {
             self.end_plugin_prompt(chat_idx, result);
@@ -325,11 +321,6 @@ impl App {
     }
 
     fn record_tool_done(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
-        if self.state.mode == Mode::Plan
-            && self.state.plan.path().is_some_and(|pp| done.wrote_to(pp))
-        {
-            self.transition_plan(PlanTrigger::WriteDone);
-        }
         self.state
             .session_mut()
             .insert_tool_output(done.id.clone(), done.output.clone());
@@ -352,6 +343,7 @@ impl App {
             self.bill(
                 chat_idx,
                 &tc.model,
+                &tc.provider,
                 tc.usage
                     .billed_with_subsidised_list_cost(tc.cost, tc.subsidised_list_cost),
             );
@@ -400,30 +392,18 @@ impl App {
                 tool,
                 scopes,
                 reason,
-                preview,
             } => {
                 let project_answers =
                     ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
-                let tool_name = tool.to_string();
-                let mut handle = 0;
                 self.open_prompt(|app| {
-                    handle = app.permission_prompt.push(
-                        id.clone(),
+                    app.permission_prompt.push(
+                        id,
                         tool,
-                        scopes.clone(),
-                        subagent_id.clone(),
+                        scopes,
+                        subagent_id,
                         project_answers,
-                        reason.clone(),
-                        preview,
+                        reason,
                     );
-                });
-                self.fire_session_event(HostEvent::PermissionRequested {
-                    request_id: handle,
-                    tool_id: &id,
-                    tool: tool_name,
-                    scopes: &scopes,
-                    reason: reason.as_deref(),
-                    subagent_id: subagent_id.as_deref(),
                 });
             }
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),

@@ -326,7 +326,11 @@ impl<'h> Agent<'h> {
             prompt: _,
             source,
         } = input;
-        self.begin(RequestOptions { thinking, fast });
+        self.begin(RequestOptions {
+            thinking,
+            fast,
+            ..Default::default()
+        });
         self.mode = mode;
         self.workflow = workflow;
         // Each message of a burst is judged on its own, and one kept message is
@@ -422,7 +426,10 @@ impl<'h> Agent<'h> {
         self.carry_from = self.history.len();
         self.stop_continuations = 0;
         self.moved_last_round = false;
-        self.opts = opts;
+        self.opts = RequestOptions {
+            display: self.config.thinking_display,
+            ..opts
+        };
     }
 
     async fn drive(&mut self) -> Result<DoneReason, AgentError> {
@@ -1066,6 +1073,7 @@ impl<'h> Agent<'h> {
                 message: response.message.clone(),
                 usage: response.usage,
                 model: self.model.id.clone(),
+                provider: Arc::clone(&self.model.provider),
                 cost,
                 subsidised_list_cost: self
                     .model
@@ -1144,7 +1152,7 @@ impl<'h> Agent<'h> {
             session_id: self.session_id.clone(),
             background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
-            transcript: self.history.mirror().cloned(),
+            context_size: self.gauge.size(),
             tool_use_id: None,
             user_response_rx: self.user_response_rx.clone(),
             reauth: self.reauth,
@@ -1480,6 +1488,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use maki_config::ThinkingDisplay;
     use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
@@ -1501,7 +1510,7 @@ mod tests {
     use super::*;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
-    use crate::agent::history::{HistorySnapshot, SharedMessages, USER_CANCEL_MARKER};
+    use crate::agent::history::USER_CANCEL_MARKER;
     use crate::agent::hook::testing::{Seen, script};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
@@ -1718,6 +1727,7 @@ mod tests {
             thinking: "stalled".into(),
             signature: None,
             reasoning_id: None,
+            progress_update: false,
         }])
     }
 
@@ -1729,6 +1739,7 @@ mod tests {
                 thinking: THOUGHT.into(),
                 signature: Some(THOUGHT_SIGNATURE.into()),
                 reasoning_id: None,
+                progress_update: false,
             },
         );
         response
@@ -2615,6 +2626,22 @@ mod tests {
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
         assert_eq!(reason, expected_reason);
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_configured_thinking_display() {
+        let provider = Arc::new(MockProvider::new(vec![text_response(StopReason::EndTurn)]));
+        let requests = Arc::clone(&provider.requests);
+        let mut history = History::new(Vec::new());
+        let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
+        let (mut agent, _event_rx) = make_agent_with(provider, model, &mut history);
+        agent.config.thinking_display = ThinkingDisplay::Updates;
+        agent.run(default_input()).await.unwrap();
+
+        assert_eq!(
+            requests.lock().unwrap()[0].opts.display,
+            ThinkingDisplay::Updates
+        );
     }
 
     /// `--max-budget-usd`: the turn that crosses the cap finishes, and the
@@ -4183,6 +4210,7 @@ mod tests {
                     thinking: "hmm".into(),
                     signature: Some("sig".into()),
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "done".into(),
@@ -4738,19 +4766,15 @@ mod tests {
         assert_eq!(agent.tool_context(Arc::default()).session_id, Some(session));
     }
 
-    /// `ctx:messages` reads the running agent's own transcript through this.
+    /// The dispatch hands the run's own gauge to the tool ctx, so a tool
+    /// reports its agent's room: a subagent never reads the parent's.
     #[test]
-    fn tool_context_carries_the_history_mirror() {
-        let mut unmirrored = History::new(Vec::new());
-        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut unmirrored);
-        assert!(agent.tool_context(Arc::default()).transcript.is_none());
-        drop(agent);
-
-        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
-        let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+    fn tool_context_carries_the_gauge() {
+        const USED: u32 = 12_345;
+        let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        let transcript = agent.tool_context(Arc::default()).transcript;
-        assert!(transcript.is_some_and(|transcript| Arc::ptr_eq(&transcript, &mirror)));
+        agent.gauge.record(USED);
+        assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
     fn answer_only(

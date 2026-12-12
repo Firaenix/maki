@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
@@ -27,7 +28,7 @@ use maki_agent::{
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingLines, ToolKey, ToolOutputLines,
+    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
@@ -51,6 +52,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
+const SNAPSHOT_ENVIRONMENT: &str =
+    "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
+const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
@@ -132,6 +136,22 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_builtins(config).unwrap();
     (reg, host)
+}
+
+/// What the model reads with every built-in plugin's hints filled in. The
+/// bare templates are pinned in `maki-agent/src/prompts/tests`, which also
+/// covers the plan prompt, since no plugin hints into it.
+#[test_case::test_case(PromptId::System, "system" ; "system")]
+#[test_case::test_case(PromptId::Research, "research" ; "research")]
+#[test_case::test_case(PromptId::General, "general" ; "general")]
+fn builtin_plugins_prompt(id: PromptId, name: &str) {
+    let (_reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
+    insta::assert_snapshot!(
+        format!("builtin_plugins_prompt_{name}"),
+        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
+    );
 }
 
 /// A tool can be registered and still stay invisible to the model, so this
@@ -217,6 +237,8 @@ maki.api.register_tool({
 
 const MINIMAL_SCHEMA: &str =
     r#"{ type = "object", properties = {}, additionalProperties = false }"#;
+
+const SHORTHAND_VALUE: &str = "Red";
 
 const STRING_FIELD_SCHEMA: &str = r#"{
     type = "object",
@@ -976,10 +998,12 @@ fn handler_state_flows_to_tool_output_and_serde() {
     assert_eq!(parsed.state(), Some(&expected), "state must survive serde");
 }
 
-/// Restores `tool` from `src` and returns the snapshot's concatenated text.
+/// Restores `tool` from `src` and returns the text of its body and header
+/// snapshots, joined.
 fn restore_snapshot_text(
     src: &str,
     tool: &str,
+    input: Value,
     clicks: Vec<usize>,
     state: Option<serde_json::Value>,
 ) -> String {
@@ -993,7 +1017,7 @@ fn restore_snapshot_text(
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: "ok".to_owned(),
-            input: serde_json::json!({}),
+            input,
             is_error: false,
             tool_output_lines: ToolOutputLines::default(),
             theme_gen: None,
@@ -1009,7 +1033,9 @@ fn restore_snapshot_text(
 
     let mut text = String::new();
     for env in iter::from_fn(|| rx.try_recv().ok()) {
-        if let maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } = env.event {
+        if let maki_agent::AgentEvent::ToolSnapshot { snapshot, .. }
+        | maki_agent::AgentEvent::ToolHeaderSnapshot { snapshot, .. } = env.event
+        {
             for line in snapshot.lines.iter() {
                 for span in &line.spans {
                     text.push_str(&span.text);
@@ -1042,8 +1068,51 @@ fn restore_reads_persisted_state(with_state: bool, expected: &str) {
             end
         }})"#,
     );
-    let text = restore_snapshot_text(&src, "state_restore", Vec::new(), state);
+    let text = restore_snapshot_text(&src, "state_restore", json!({}), Vec::new(), state);
     assert!(text.contains(expected), "expected {expected:?} in: {text}");
+}
+
+/// The stored call keeps the shorthand the model sent. Restore and header
+/// must still see the clean shape the live handler got.
+#[test_case::test_case(
+    r#"{ type = "object", required = { "target" },
+         properties = { target = { type = "string", alias = "file_path" } } }"#,
+    json!({ "file_path": SHORTHAND_VALUE }),
+    "input.target"
+    ; "alias"
+)]
+#[test_case::test_case(
+    r#"{ type = "object", required = { "items" }, properties = { items = {
+         type = "array", accept_single = true,
+         items = { type = "object", required = { "label" },
+                   properties = { label = { type = "string" } } } } } }"#,
+    json!({ "label": SHORTHAND_VALUE }),
+    "input.items[1].label"
+    ; "accept_single"
+)]
+fn restore_sees_canonical_input_from_shorthand(schema: &str, input: Value, probe: &str) {
+    let src = format!(
+        r#"local function probe(input) return {probe} end
+        maki.api.register_tool({{
+            name = "shorthand_restore",
+            description = "t",
+            schema = {schema},
+            handler = function() return "ok" end,
+            header = function(input) return "header=" .. probe(input) end,
+            restore = function(input)
+                local buf = maki.ui.buf()
+                buf:line("body=" .. probe(input))
+                return buf
+            end
+        }})"#,
+    );
+    let text = restore_snapshot_text(&src, "shorthand_restore", input, Vec::new(), None);
+    for expected in [
+        format!("header={SHORTHAND_VALUE}"),
+        format!("body={SHORTHAND_VALUE}"),
+    ] {
+        assert!(text.contains(&expected), "expected {expected:?} in: {text}");
+    }
 }
 
 #[test]
@@ -1075,6 +1144,7 @@ fn restore_ctx_is_userdata_with_gated_capabilities() {
     let text = restore_snapshot_text(
         &src,
         "ctx_restore",
+        json!({}),
         Vec::new(),
         Some(serde_json::json!({ "tag": "hi" })),
     );
@@ -1218,7 +1288,7 @@ fn restore_snapshot_contains_async_run_content(clicks: Vec<usize>, expected: &st
             end
         }})"#,
     );
-    let text = restore_snapshot_text(&src, "async_restore", clicks, None);
+    let text = restore_snapshot_text(&src, "async_restore", json!({}), clicks, None);
     assert!(text.contains("sync line"), "sync content missing: {text}");
     assert!(
         text.contains(expected),
@@ -4746,22 +4816,6 @@ fn register_command_nargs_values(nargs_field: &str) -> usize {
     host.command_reader().load().commands[0].max_args
 }
 
-#[test_case::test_case("" => false ; "default_off")]
-#[test_case::test_case("interactive = true," => true ; "declared")]
-#[test_case::test_case("interactive = false," => false ; "declared_off")]
-fn register_command_interactive_flag(field: &str) -> bool {
-    let host = PluginHost::new(fresh_registry()).unwrap();
-    host.load_source(
-        "cmd_interactive",
-        &format!(
-            r#"maki.api.register_command({{ name = "/pick", {field} handler = function() end }})"#
-        ),
-    )
-    .unwrap();
-
-    host.command_reader().load().commands[0].interactive
-}
-
 #[test_case::test_case("a  b c", "a  b c|a,b,c" ; "raw_text_and_split_list")]
 #[test_case::test_case("", "|" ; "empty_args")]
 fn command_handler_receives_args_and_fargs(args: &str, expected_flash: &str) {
@@ -4781,7 +4835,7 @@ fn command_handler_receives_args_and_fargs(args: &str, expected_flash: &str) {
     .unwrap();
     let mut rx = host.take_ui_action_rx().unwrap();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0, None);
+        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0);
 
     let action = wait_next(&mut rx, Duration::from_secs(5)).expect("command handler did not run");
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == expected_flash));
@@ -4822,135 +4876,24 @@ fn run_command_round_trips_through_ui(reply: Result<(), String>, expected_flash:
     );
     let mut rx = host.take_ui_action_rx().unwrap();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0, None);
+        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0);
 
     let maki_lua::UiAction::RunCommand {
         cmdline,
         depth,
         caller,
-        session,
         reply_tx,
     } = wait_next(&mut rx, Duration::from_secs(5)).expect(RUN_COMMAND_NO_ACTION)
     else {
         panic!("{RUN_COMMAND_NO_ACTION}");
     };
     assert_eq!((cmdline.as_str(), depth), ("/cd ~/src", 1));
-    assert_eq!(session, None, "no opts means the focused session");
     assert!(!caller.is_allowed(maki_lua::Permission::Agent));
     reply_tx.send(reply).unwrap();
 
     let action = wait_next(&mut rx, Duration::from_secs(5)).expect(RUN_COMMAND_NO_ACTION);
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == expected_flash));
 }
-/// The UI answers with JSON and the handler sees it as a Lua array.
-#[test]
-fn list_commands_round_trips_through_ui() {
-    let mut host = PluginHost::new(fresh_registry()).unwrap();
-    host.load_source(
-        "p",
-        r#"
-        maki.api.register_command({
-            name = "/ls",
-            handler = function()
-                local cmds = maki.api.list_commands()
-                local c = cmds[1]
-                maki.ui.flash(c.name .. "|" .. c.source .. "|" .. tostring(c.interactive))
-            end,
-        })
-        "#,
-    )
-    .unwrap();
-    let mut rx = host.take_ui_action_rx().unwrap();
-    host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/ls"), String::new(), 0, None);
-
-    let maki_lua::UiAction::ListCommands { reply_tx, .. } =
-        wait_next(&mut rx, Duration::from_secs(5)).expect("list_commands did not reach the UI")
-    else {
-        panic!("expected ListCommands");
-    };
-    reply_tx
-        .send(Ok(serde_json::json!([
-            {"name": "/model", "source": "builtin", "interactive": true}
-        ])))
-        .unwrap();
-    let action = wait_next(&mut rx, Duration::from_secs(5)).unwrap();
-    assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "/model|builtin|true"));
-}
-
-/// A handler learns which chat it runs in, and can aim the next command at
-/// that same chat even when it is not the focused one.
-#[test]
-fn run_command_forwards_session_both_ways() {
-    let mut host = PluginHost::new(fresh_registry()).unwrap();
-    host.load_source(
-        "p",
-        r#"
-        maki.api.register_command({
-            name = "/here",
-            handler = function(opts)
-                maki.api.run_command("/new", { session = opts.session })
-            end,
-        })
-        "#,
-    )
-    .unwrap();
-    let mut rx = host.take_ui_action_rx().unwrap();
-    host.event_handle().run_command(
-        Arc::from("p"),
-        Arc::from("/here"),
-        String::new(),
-        0,
-        Some("s-bg".into()),
-    );
-
-    let maki_lua::UiAction::RunCommand {
-        cmdline, session, ..
-    } = wait_next(&mut rx, Duration::from_secs(5)).expect(RUN_COMMAND_NO_ACTION)
-    else {
-        panic!("{RUN_COMMAND_NO_ACTION}");
-    };
-    assert_eq!(cmdline, "/new");
-    assert_eq!(session.as_deref(), Some("s-bg"));
-}
-
-/// An alias like `/clear` calls `run_command` with no session. Run in a
-/// background tab, it must stay there instead of resetting the focused one.
-#[test]
-fn run_command_without_session_inherits_the_handlers() {
-    let mut host = PluginHost::new(fresh_registry()).unwrap();
-    host.load_source(
-        "p",
-        r#"
-        maki.api.register_command({
-            name = "/clear",
-            handler = function()
-                maki.api.run_command("/new")
-            end,
-        })
-        "#,
-    )
-    .unwrap();
-    let mut rx = host.take_ui_action_rx().unwrap();
-    let background = MakiId::generate().to_string();
-    host.event_handle().run_command(
-        Arc::from("p"),
-        Arc::from("/clear"),
-        String::new(),
-        0,
-        Some(background.clone()),
-    );
-
-    let maki_lua::UiAction::RunCommand {
-        cmdline, session, ..
-    } = wait_next(&mut rx, Duration::from_secs(5)).expect(RUN_COMMAND_NO_ACTION)
-    else {
-        panic!("{RUN_COMMAND_NO_ACTION}");
-    };
-    assert_eq!(cmdline, "/new");
-    assert_eq!(session, Some(background));
-}
-
 #[test_case::test_case(
     r#"maki.api.register_command({ name = "", handler = function() end })"#,
     "non-empty" ; "empty_name"
@@ -6192,17 +6135,49 @@ fn restore_tool_async_ordering_and_delivery() {
     );
 }
 
+#[test]
+fn write_tool_append_reports_appended_bytes_and_file_size() {
+    const EXISTING: &str = "alpha\n";
+    const APPENDED: &str = "beta\n";
+
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    std::fs::write(&path, EXISTING).unwrap();
+
+    let output = exec_tool(
+        &reg,
+        "write",
+        serde_json::json!({"path": path, "content": APPENDED, "append": true}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{EXISTING}{APPENDED}")
+    );
+    let appended = format!("appended {} bytes to ", APPENDED.len());
+    let total = format!("(file now {} bytes)", EXISTING.len() + APPENDED.len());
+    assert!(
+        output.starts_with(&appended) && output.ends_with(&total),
+        "got: {output}"
+    );
+}
+
+/// The paths are not `.md`: compiling the markdown syntax costs seconds of
+/// CPU in a debug build, which a loaded CI runner stretches past the 30s
+/// restore barrier, and the assertions only read plain text.
 #[test_case::test_case(
     "write",
-    serde_json::json!({"path": "/tmp/x.md", "content": "alpha\nbeta"}),
-    "wrote 10 bytes to /tmp/x.md",
+    serde_json::json!({"path": "/tmp/x.txt", "content": "alpha\nbeta"}),
+    "wrote 10 bytes to /tmp/x.txt",
     &["alpha", "beta"]
     ; "write_tool_restores_file_content"
 )]
 #[test_case::test_case(
     "memory",
-    serde_json::json!({"command": "write", "path": "n.md", "content": "gamma"}),
-    "wrote n.md (1 lines)",
+    serde_json::json!({"command": "write", "path": "n.txt", "content": "gamma"}),
+    "wrote n.txt (1 lines)",
     &["gamma"]
     ; "memory_write_restores_saved_content"
 )]
@@ -7391,7 +7366,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     .unwrap();
     let mut rx = host.take_ui_action_rx().unwrap();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0, None);
+    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0);
 
     let action = wait_next(&mut rx, Duration::from_secs(5))
         .expect("async.run task starved while its command handler was parked");
@@ -7421,7 +7396,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     .unwrap();
     let mut rx = host.take_ui_action_rx().unwrap();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0, None);
+    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0);
 
     let action = wait_next(&mut rx, Duration::from_secs(5))
         .expect("job callbacks starved while command handler was parked");
@@ -7610,6 +7585,7 @@ mod read_tool_params {
         const HEAD: &str = "first\nsecond\n";
         const OVER_LUA_HEAP: u64 = 600 * 1024 * 1024;
         const DEFAULT_MAX_LINE_BYTES: usize = 500;
+        const DEFAULT_MAX_SINGLE_LINE_BYTES: usize = 8192;
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.log");
@@ -7627,7 +7603,29 @@ mod read_tool_params {
             serde_json::json!({ "path": path.to_str().unwrap(), "offset": 2, "limit": 2 }),
         );
         let huge_line_cut = "\0".repeat(DEFAULT_MAX_LINE_BYTES);
-        assert_eq!(out, Ok(format!("2: second\n3: {huge_line_cut}...")));
+        let huge_line_bytes = OVER_LUA_HEAP - HEAD.len() as u64;
+        assert_eq!(
+            out,
+            Ok(format!(
+                "2: second\n3: {huge_line_cut}...\n\nLines cut at {DEFAULT_MAX_LINE_BYTES} bytes, the `...` at their end is not in the file: 3 ({huge_line_bytes} bytes). Read one alone (limit=1) for up to {DEFAULT_MAX_SINGLE_LINE_BYTES} bytes of it."
+            ))
+        );
+    }
+
+    #[test_case::test_case(2000, 2000, "" ; "comes_whole")]
+    #[test_case::test_case(9000, 8192, "...\n\nLines cut at 8192 bytes, the `...` at their end is not in the file: 2 (9000 bytes)." ; "is_cut_at_its_own_limit")]
+    fn a_line_read_alone(line_bytes: usize, kept_bytes: usize, tail: &str) {
+        let (reg, _host) = builtins_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        std::fs::write(&path, format!("short\n{}\n", "x".repeat(line_bytes))).unwrap();
+
+        let out = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({ "path": path.to_str().unwrap(), "offset": 2, "limit": 1 }),
+        );
+        assert_eq!(out, Ok(format!("2: {}{tail}", "x".repeat(kept_bytes))));
     }
 
     #[test]
@@ -8888,10 +8886,12 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
     const OPENED_UNDER: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     const LOWERED_TO: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Off,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
@@ -9490,32 +9490,10 @@ mod session_owned_ui {
     fn window_outside_a_tool_call_has_no_owner() {
         let (_reg, mut host) = host();
 
-        host.event_handle().run_command(
-            Arc::from(PLUGIN),
-            Arc::from(COMMAND),
-            String::new(),
-            0,
-            None,
-        );
+        host.event_handle()
+            .run_command(Arc::from(PLUGIN), Arc::from(COMMAND), String::new(), 0);
 
         assert_eq!(opened_in(&mut host), None);
-    }
-
-    /// A command sent to a tab runs in it, so the windows it opens go there.
-    #[test]
-    fn window_from_a_command_goes_to_its_session() {
-        let (_reg, mut host) = host();
-        let session = MakiId::generate();
-
-        host.event_handle().run_command(
-            Arc::from(PLUGIN),
-            Arc::from(COMMAND),
-            String::new(),
-            0,
-            Some(session.to_string()),
-        );
-
-        assert_eq!(opened_in(&mut host), Some(session));
     }
 
     /// A typo here would quietly put the window or hint in the wrong tab.
@@ -9797,6 +9775,7 @@ maki.api.register_tool({
 }
 
 const FILE_TOOL_NOTE_HEAD: &str = "[Use dedicated tools for files, not bash: ";
+const FILE_TOOL_NOTE_TAIL: &str = ". The command still ran.]";
 const FILE_TOOL_NOTE_OPTION: &str = "file_tool_note";
 
 fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig)) -> String {
@@ -9818,7 +9797,7 @@ fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig))
 fn file_tool_note(reply: &str) -> Option<&str> {
     reply
         .strip_prefix(FILE_TOOL_NOTE_HEAD)
-        .and_then(|rest| rest.split_once(".]"))
+        .and_then(|rest| rest.split_once(FILE_TOOL_NOTE_TAIL))
         .map(|(items, _)| items)
 }
 
@@ -9829,6 +9808,12 @@ fn file_tool_note(reply: &str) -> Option<&str> {
 #[test_case::test_case("sed -n '2,4p' /dev/null", Some("the read tool instead of sed") ; "sed_line_range")]
 #[test_case::test_case("sed -n '/a/,/b/p' /dev/null", None ; "sed_pattern_range")]
 #[test_case::test_case("cat /dev/null | wc -l", None ; "pipe_source")]
+#[test_case::test_case("grep -rn a /dev/null | head -n 20", Some("the grep tool instead of grep") ; "search_cut_by_head")]
+#[test_case::test_case("cd /dev && cat null | head -5", Some("the read tool instead of cat") ; "read_cut_by_head")]
+#[test_case::test_case("ls /dev | head -3", None ; "listing_cut_by_head")]
+#[test_case::test_case("grep -n a /dev/null | head -c 5", None ; "head_counting_bytes")]
+#[test_case::test_case("grep -n a /dev/null | head -n 1 | wc -l", None ; "head_in_a_longer_pipe")]
+#[test_case::test_case("printf 'a\\n' | head -n 1", None ; "head_cutting_other_output")]
 #[test_case::test_case("grep -rn a /dev/null 2>&1", Some("the grep tool instead of grep") ; "stderr_merged_into_stdout")]
 #[test_case::test_case("cat /dev/null/missing 2>/dev/null", Some("the read tool instead of cat") ; "stderr_discarded")]
 #[test_case::test_case("find /dev/null -type f -name x", Some("the glob tool instead of find") ; "find_files_by_name")]
@@ -9837,6 +9822,9 @@ fn file_tool_note(reply: &str) -> Option<&str> {
 #[test_case::test_case("grep -c a /dev/null", Some("the grep tool instead of grep") ; "counting_grep")]
 #[test_case::test_case("grep -rl a /dev/null", Some("the grep tool instead of grep") ; "grep_listing_the_matching_files")]
 #[test_case::test_case("grep -rvn a /dev/null", None ; "inverted_grep_among_short_flags")]
+#[test_case::test_case("rg -n zzz-no-match --type rust /dev/null", Some("the grep tool instead of rg") ; "rg_file_type")]
+#[test_case::test_case("rg zzz-no-match -t rust /dev/null", Some("the grep tool instead of rg") ; "rg_short_file_type")]
+#[test_case::test_case("rg zzz-no-match --type-not rust /dev/null", None ; "rg_excluded_file_type")]
 #[test_case::test_case("ls -l /dev/null", None ; "long_listing")]
 #[test_case::test_case("tail -n 1 /dev/null", Some("the read tool instead of tail") ; "lines_from_the_end")]
 #[test_case::test_case("tail -f /dev/null/missing", None ; "following_a_file")]
@@ -9849,9 +9837,33 @@ fn file_tool_note(reply: &str) -> Option<&str> {
 #[test_case::test_case("echo \"$(cat /dev/null)\"", None ; "command_substitution")]
 #[test_case::test_case("for f in /dev/null; do cat \"$f\"; done", None ; "loop_body")]
 #[test_case::test_case("git grep -c zzz-no-match -- /dev/null", None ; "subcommand_named_grep")]
+#[test_case::test_case("V=/dev\ncd \"$V\"; cat null; echo ---; cat null", Some("the read tool instead of cat") ; "reads_held_together_by_glue")]
+#[test_case::test_case("ls /dev/null; stat /dev/null", None ; "beside_a_command_no_tool_covers")]
+#[test_case::test_case("ls /dev/null; for d in /dev/null; do rg zzz-no-match \"$d\"; done", None ; "beside_a_loop")]
+#[test_case::test_case("cat /dev/null && cat /dev/null | wc -l", None ; "beside_a_pipe")]
 fn bash_names_the_file_tool_a_command_stands_in_for(command: &str, expected: Option<&str>) {
     let reply = bash_reply(command, |_| {});
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
+}
+
+/// A redirect, glob, or other shell syntax glued to a leading `cd` is not
+/// part of the directory. The hint steps aside and bash runs the command,
+/// instead of the job starting in a directory named e.g. `/tmp/x 2>/dev/null`.
+#[test_case::test_case("cd {} 2>/dev/null && pwd" ; "trailing_redirect")]
+#[test_case::test_case("cd {}* && pwd" ; "glob")]
+#[test_case::test_case(r#"cd "{}" && pwd"# ; "quoted")]
+#[test_case::test_case("cd {} && pwd" ; "plain_hint_still_applies")]
+fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    // `pwd` prints the real path, and macOS keeps its tempdirs behind the `/var` symlink.
+    let real_dir = dir.path().canonicalize().unwrap();
+    let path = real_dir.to_str().unwrap();
+    let reply = bash_reply(&template.replace("{}", path), |_| {});
+    assert_eq!(
+        reply.lines().next().unwrap_or_default(),
+        path,
+        "got: {reply}"
+    );
 }
 
 #[test]
@@ -9881,160 +9893,4 @@ fn bash_note_names_only_tools_the_model_can_call(
         config.allowed_tools = owned(allowed);
     });
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
-}
-
-#[test]
-fn list_plugins_reports_registrations_load_failures_and_runtime_errors() {
-    let disabled = maki_config::NON_TOOL_BUILTINS[0];
-    let plugins = HashMap::from([(
-        disabled.to_owned(),
-        maki_config::PluginFileConfig {
-            enabled: Some(false),
-            ..Default::default()
-        },
-    )]);
-    let (reg, host) = builtins_host_with(&PluginsConfig::from_plugins(plugins));
-    let src = format!(
-        r#"
-maki.api.create_autocmd("ProbeFailure", {{
-    callback = function() error("kaboom") end,
-}})
-maki.api.register_command({{ name = "/probe", handler = function() end }})
-maki.api.register_tool({{
-    name = "list_plugins_probe",
-    description = "returns list_plugins as json",
-    schema = {MINIMAL_SCHEMA},
-    audiences = {{ "main" }},
-    handler = function()
-        return maki.json.encode(maki.api.list_plugins())
-    end,
-}})
-"#
-    );
-    host.load_source("probe", &src).unwrap();
-    host.load_source("broken", "error('nope')")
-        .expect_err("load must fail");
-    maki_lua::test_support::fire_autocmd(&host.event_handle(), "ProbeFailure", json!({}));
-
-    let out = exec_tool(&reg, "list_plugins_probe", json!({})).unwrap();
-    let list: Vec<Value> = serde_json::from_str(&out).unwrap();
-    let find = |name: &str| {
-        list.iter()
-            .find(|p| p["name"] == name)
-            .unwrap_or_else(|| panic!("{name} missing from {out}"))
-    };
-
-    let probe = find("probe");
-    assert_eq!(probe["loaded"], true);
-    assert_eq!(probe["commands"], json!(["/probe"]));
-    assert_eq!(probe["tools"], json!(["list_plugins_probe"]));
-    assert_eq!(probe["autocmds"], 1);
-    let errors = probe["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1, "{out}");
-    assert_eq!(errors[0]["seam"], "autocmd");
-    assert!(errors[0]["msg"].as_str().unwrap().contains("kaboom"));
-
-    let broken = find("broken");
-    assert_eq!(broken["loaded"], false);
-    assert!(broken["load_error"].as_str().unwrap().contains("nope"));
-
-    let disabled = find(disabled);
-    assert_eq!(disabled["source"], "bundled");
-    assert_eq!(disabled["enabled"], false);
-    assert_eq!(disabled["loaded"], false);
-}
-
-const QUESTION_INPUT_LABEL: &str = "Proceed?";
-const REMOTE_PICK: &str = "Yes";
-/// What a form opened on a host with no UI reads as: its window closes at once.
-const FORM_DISMISSED: &str = "(question dismissed by user)";
-
-fn question_host(layer: &str, granted: PluginPermissions) -> (Arc<ToolRegistry>, PluginHost) {
-    let reg = fresh_registry();
-    let mut host = PluginHost::start(Arc::clone(&reg), Interaction::None, true).unwrap();
-    host.load_builtins(&PluginsConfig {
-        enabled: true,
-        names: vec!["question".to_owned(), "batch".to_owned()],
-        packages: Vec::new(),
-        opts: HashMap::new(),
-    })
-    .unwrap();
-    host.load_source_with_permissions("remote", layer, granted)
-        .expect("layer plugin loads");
-    (reg, host)
-}
-
-fn question_layer(reply: &str) -> String {
-    format!(
-        r#"maki.api.set_slot("question.form", function(prev, questions, ev, on_open)
-            return {reply}
-        end)"#
-    )
-}
-
-fn ask_question(reg: &ToolRegistry) -> Result<String, String> {
-    exec_tool(
-        reg,
-        "question",
-        json!({ "questions": [{ "question": QUESTION_INPUT_LABEL, "options": [{ "label": REMOTE_PICK }] }] }),
-    )
-}
-
-/// A hub answering for an away user layers the form instead of the user
-/// reaching the terminal, and the model reads that answer.
-#[test_case::test_case(r#"{ type = "submit", answers = { { "Yes" } } }"#, "Q1: Yes" ; "submit")]
-#[test_case::test_case(r#"{ type = "dismiss" }"#, "dismissed" ; "dismiss")]
-fn a_trusted_question_form_layer_answers_for_the_user(reply: &str, expected: &str) {
-    let (reg, _host) = question_host(&question_layer(reply), PluginPermissions::trusted());
-    let out = ask_question(&reg).expect("an answered question succeeds");
-    assert!(out.contains(expected), "got: {out}");
-}
-
-/// The slot needs no tool id, so a question nested in `batch`, whose call has
-/// none, reaches the layer like a top-level one.
-#[test]
-fn a_question_form_layer_answers_a_question_nested_in_batch() {
-    let (reg, _host) = question_host(
-        &question_layer(r#"{ type = "submit", answers = { { "Yes" } } }"#),
-        PluginPermissions::trusted(),
-    );
-    let question = json!({ "questions": [{ "question": QUESTION_INPUT_LABEL, "options": [{ "label": REMOTE_PICK }] }] });
-    let out = exec_tool_in(
-        &reg,
-        "batch",
-        json!({ "tool_calls": [{ "tool": "question", "parameters": question }] }),
-        Some(Arc::clone(&reg)),
-    )
-    .expect("the batch succeeds");
-    assert!(out.contains("Q1: Yes"), "got: {out}");
-}
-
-/// Answering stands in for the user, so a layer short of every permission is
-/// skipped and the form opens.
-#[test]
-fn an_untrusted_question_form_layer_is_skipped() {
-    let (reg, _host) = question_host(
-        &question_layer(r#"{ type = "submit", answers = { { "Yes" } } }"#),
-        PluginPermissions::denied(),
-    );
-    let out = ask_question(&reg);
-    assert!(
-        matches!(&out, Ok(text) if text == FORM_DISMISSED),
-        "the form must open: {out:?}"
-    );
-}
-
-/// A reply outside the form's shape would reach the model garbled, so the
-/// form opens instead.
-#[test]
-fn a_malformed_question_form_reply_falls_back_to_the_form() {
-    let (reg, _host) = question_host(
-        &question_layer(r#"{ type = "submit", answers = "Yes" }"#),
-        PluginPermissions::trusted(),
-    );
-    let out = ask_question(&reg);
-    assert!(
-        matches!(&out, Ok(text) if text == FORM_DISMISSED),
-        "the form must open: {out:?}"
-    );
 }

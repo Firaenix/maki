@@ -1,29 +1,21 @@
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use unicode_width::UnicodeWidthChar;
+use ratatui::widgets::Paragraph;
 
-use maki_agent::PermissionPreview;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
+use maki_config::ToolKey;
 use maki_config::project::TrustState;
-use maki_config::{DEFAULT_PERMISSION_EXPAND_KEY, ToolKey};
-use maki_lua::Key;
 
 use crate::components::Overlay;
-use crate::components::code_view::{render_file, render_snippet_diff};
 use crate::components::form::{FORM_WRAP, render_form};
 use crate::components::hint_line;
 use crate::components::is_ctrl;
-use crate::components::shell_format::format_command;
 use crate::components::{Caret, field_line, painted_caret};
-use crate::highlight;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -88,176 +80,6 @@ const CONFIRM_DENY_PROJECT_SESSION_HINTS: &[(&str, &str)] = &[
 
 const DENY_GUIDANCE_HINTS: &[(&str, &str)] = &[("Enter", "Deny"), ("Esc", "Cancel")];
 const QUEUED_NOTICE: &str = "more request(s) waiting";
-const EXPAND_HINT: &str = "Expand";
-const COLLAPSE_HINT: &str = "Collapse";
-const EXPANDED_NAV_ROW: &[(&str, &str)] = &[
-    ("j/k", "Scroll"),
-    ("PgUp/PgDn", "Page"),
-    ("g/G", "Top/bottom"),
-    ("Esc/q", "Collapse"),
-];
-const PREVIEW_TRUNCATED: &str = "… cut short, the call carries more than this";
-const TITLE: &str = " Permission Required ";
-/// Answer keys win over the expand key, so one bound on top of them would
-/// leave nothing to expand with.
-const ANSWER_KEYS: &[char] = &['y', 'n', 'a', 'A', 'd', 'D', 's'];
-
-fn is_shell(tool: &ToolKey) -> bool {
-    matches!(tool, ToolKey::Native(name) if &**name == "bash")
-}
-
-/// One row of spans per line of {text}, highlighted as bash when {shell}.
-/// Highlighting runs over the lines in order so a heredoc or a quote that
-/// spans lines keeps its colour.
-fn highlighted_rows(text: &str, shell: bool, value_style: Style) -> Vec<Vec<Span<'static>>> {
-    let mut hl =
-        (shell && highlight::is_ready()).then(|| maki_highlight::Highlighter::for_token("bash"));
-    text.split('\n')
-        .map(|line| match hl.as_mut() {
-            Some(hl) => highlight::highlight_line(hl, &format!("{line}\n"))
-                .into_iter()
-                .map(|span| {
-                    let content = span.content.trim_end_matches('\n').to_owned();
-                    Span::styled(content, span.style)
-                })
-                .filter(|span| !span.content.is_empty())
-                .collect(),
-            None => vec![Span::styled(line.to_owned(), value_style)],
-        })
-        .collect()
-}
-
-/// A bash scope is the command itself: each line of it gets its own row,
-/// highlighted as bash, with the label on the first.
-fn scope_lines(
-    label: &'static str,
-    scope: &str,
-    shell: bool,
-    label_style: Style,
-    value_style: Style,
-) -> Vec<Line<'static>> {
-    let rows = if shell {
-        highlighted_rows(scope, true, value_style)
-    } else {
-        vec![vec![Span::styled(scope.to_owned(), value_style)]]
-    };
-    rows.into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let mut spans = vec![
-                Span::raw("  "),
-                Span::styled(if i == 0 { label } else { "      " }, label_style),
-            ];
-            spans.extend(row);
-            Line::from(spans)
-        })
-        .collect()
-}
-
-/// Cuts {spans} into rows at most {width} columns wide, keeping each piece's
-/// style, so the expanded view can number source lines and still wrap them.
-fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
-    let mut rows = vec![Vec::new()];
-    let mut used = 0;
-    for span in spans {
-        let mut chunk = String::new();
-        for ch in span.content.chars() {
-            let w = ch.width().unwrap_or(0);
-            if used > 0 && used + w > width {
-                if !chunk.is_empty() {
-                    let piece = Span::styled(std::mem::take(&mut chunk), span.style);
-                    rows.last_mut().expect("never empty").push(piece);
-                }
-                rows.push(Vec::new());
-                used = 0;
-            }
-            chunk.push(ch);
-            used += w;
-        }
-        if !chunk.is_empty() {
-            rows.last_mut()
-                .expect("never empty")
-                .push(Span::styled(chunk, span.style));
-        }
-    }
-    rows
-}
-
-/// Wraps rendered code to {width}, treating each line's first span as its
-/// gutter: continuation rows hang under the code, not under the number.
-fn hang_wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        let mut spans = line
-            .spans
-            .into_iter()
-            .map(|span| Span::styled(span.content.trim_end_matches('\n').to_owned(), span.style))
-            .filter(|span| !span.content.is_empty());
-        let Some(gutter) = spans.next() else {
-            out.push(Line::raw(""));
-            continue;
-        };
-        let gutter_width = gutter.width();
-        let avail = (width as usize).saturating_sub(2 + gutter_width).max(1);
-        for (k, piece) in wrap_spans(spans.collect(), avail).into_iter().enumerate() {
-            let lead = if k == 0 {
-                gutter.clone()
-            } else {
-                Span::raw(" ".repeat(gutter_width))
-            };
-            let mut row = vec![Span::raw("  "), lead];
-            row.extend(piece);
-            out.push(Line::from(row));
-        }
-    }
-    out
-}
-
-/// A write as the file it leaves, an edit as a diff per replacement.
-fn preview_lines(preview: &PermissionPreview, highlight: bool) -> Vec<Line<'static>> {
-    let t = theme::current();
-    let heading = |label: &'static str, path: &str| {
-        Line::from(vec![
-            Span::styled(label, t.tool_dim),
-            Span::styled(path.to_owned(), Style::new().fg(t.foreground)),
-        ])
-    };
-    let mut lines = Vec::new();
-    match preview {
-        PermissionPreview::Write {
-            path,
-            content,
-            append,
-            ..
-        } => {
-            lines.push(heading(if *append { "append " } else { "write " }, path));
-            lines.extend(render_file(path, content, highlight));
-        }
-        PermissionPreview::Edit { path, edits, .. } => {
-            lines.push(heading("edit ", path));
-            for (i, edit) in edits.iter().enumerate() {
-                if edits.len() > 1 {
-                    lines.push(Line::raw(""));
-                    lines.push(Line::from(Span::styled(
-                        format!("edit {}/{}", i + 1, edits.len()),
-                        t.tool_dim,
-                    )));
-                }
-                lines.extend(render_snippet_diff(path, &edit.old, &edit.new, highlight));
-            }
-        }
-    }
-    if preview.truncated() {
-        lines.push(Line::from(Span::styled(PREVIEW_TRUNCATED, t.tool_dim)));
-    }
-    lines
-}
-
-fn wrapped_height(lines: &[Line<'static>], width: u16) -> u16 {
-    Paragraph::new(lines.to_vec())
-        .wrap(FORM_WRAP)
-        .line_count(width) as u16
-}
 
 fn aligned_hint_rows(rows: &[&[(&str, &str)]]) -> Vec<Line<'static>> {
     let t = theme::current();
@@ -322,13 +144,7 @@ impl ProjectAnswers {
     }
 }
 
-/// Hands every queued ask a handle unique across the process. The agent's id
-/// cannot name an ask on its own: it is empty for calls nested in batch or
-/// code_execution, and each session queues its asks separately.
-static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-
 struct Request {
-    handle: u64,
     id: String,
     tool: ToolKey,
     scopes: Vec<String>,
@@ -338,20 +154,12 @@ struct Request {
     /// Set when a plugin escalated the call, so the user sees why they are
     /// asked about a call their rules might have let through.
     reason: Option<String>,
-    /// What a file write would put on disk. The expanded view shows it in
-    /// place of the scopes, which only name the file.
-    preview: Option<PermissionPreview>,
-    /// The preview highlighted, kept since every frame draws it and a big
-    /// write is slow to highlight. Tagged with whether highlighting was ready,
-    /// so a plain copy made during warmup is redone once it is.
-    preview_lines: RefCell<Option<(bool, Vec<Line<'static>>)>>,
 }
 
 /// An answer carries the ask it settles: the agent only accepts one naming the
 /// request it is parked on, and the ask on screen is not always the last one in.
 #[derive(Debug)]
 pub struct AnsweredRequest {
-    pub handle: u64,
     pub id: String,
     pub subagent_id: Option<String>,
     pub answer: PermissionAnswer,
@@ -371,14 +179,6 @@ pub struct PermissionPrompt {
     queue: VecDeque<Request>,
     state: PromptState,
     buffer: TextBuffer,
-    expand_key: Key,
-    expanded: bool,
-    /// The expanded view's first body row. Cells because only drawing knows
-    /// how many rows the body wraps to and how many fit, and the keys that
-    /// page and clamp need both.
-    scroll: Cell<u16>,
-    page: Cell<u16>,
-    total: Cell<u16>,
 }
 
 impl Overlay for PermissionPrompt {
@@ -409,81 +209,9 @@ impl PermissionPrompt {
             queue: VecDeque::new(),
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
-            expand_key: default_expand_key(),
-            expanded: false,
-            scroll: Cell::new(0),
-            page: Cell::new(0),
-            total: Cell::new(0),
         }
     }
 
-    /// Takes `ui.permission_expand_key`. A key that does not parse, that the
-    /// host reserves, or that is already an answer keeps the default, since
-    /// the prompt must stay answerable either way.
-    pub fn with_expand_key(mut self, notation: &str) -> Self {
-        match parse_expand_key(notation) {
-            Ok(key) => self.expand_key = key,
-            Err(error) => tracing::warn!(
-                key = notation,
-                error,
-                "ignoring ui.permission_expand_key, using \"{DEFAULT_PERMISSION_EXPAND_KEY}\""
-            ),
-        }
-        self
-    }
-
-    fn set_expanded(&mut self, expanded: bool) {
-        self.expanded = expanded;
-        self.scroll.set(0);
-    }
-
-    fn max_scroll(&self) -> u16 {
-        self.total.get().saturating_sub(self.page.get())
-    }
-
-    /// Expand, collapse and scroll. Only in the plain prompt: a half-typed
-    /// deny reason takes every letter, and a confirm takes any key to cancel.
-    fn view_key(&mut self, key: KeyEvent) -> bool {
-        if self.state != PromptState::Normal {
-            return false;
-        }
-        if Key::from_event(key) == Some(self.expand_key) {
-            self.set_expanded(!self.expanded);
-            return true;
-        }
-        if !self.expanded
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return false;
-        }
-        let (scroll, page) = (self.scroll.get(), self.page.get().max(1));
-        let to = match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.set_expanded(false);
-                return true;
-            }
-            KeyCode::Char('j') | KeyCode::Down => scroll.saturating_add(1),
-            KeyCode::Char('k') | KeyCode::Up => scroll.saturating_sub(1),
-            KeyCode::PageDown => scroll.saturating_add(page),
-            KeyCode::PageUp => scroll.saturating_sub(page),
-            KeyCode::Char('g') | KeyCode::Home => 0,
-            KeyCode::Char('G') | KeyCode::End => u16::MAX,
-            _ => return false,
-        };
-        // Before the first draw nothing is known to clamp against; the draw
-        // clamps then.
-        let to = if self.total.get() > 0 {
-            to.min(self.max_scroll())
-        } else {
-            to
-        };
-        self.scroll.set(to);
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         id: String,
@@ -492,9 +220,7 @@ impl PermissionPrompt {
         subagent_id: Option<String>,
         project_answers: ProjectAnswers,
         reason: Option<String>,
-        preview: Option<PermissionPreview>,
-    ) -> u64 {
-        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    ) {
         let allow_scopes = generalized_scopes(&tool, &scopes);
         let allow_scopes = if allow_scopes == scopes {
             vec![]
@@ -502,7 +228,6 @@ impl PermissionPrompt {
             allow_scopes
         };
         self.queue.push_back(Request {
-            handle,
             id,
             tool,
             scopes,
@@ -510,58 +235,22 @@ impl PermissionPrompt {
             allow_scopes,
             project_answers,
             reason,
-            preview,
-            preview_lines: RefCell::default(),
         });
-        handle
     }
 
     fn reset_entry(&mut self) {
         self.state = PromptState::Normal;
         self.buffer = TextBuffer::new(String::new());
-        self.set_expanded(false);
     }
 
     /// A cancelled subagent has nothing left to answer with, so its asks leave
     /// with it instead of parking the panel on a dead tool call.
-    pub fn drop_subagent(&mut self, subagent_id: &str) -> Vec<u64> {
+    pub fn drop_subagent(&mut self, subagent_id: &str) {
         let owns = |request: &Request| request.subagent_id.as_deref() == Some(subagent_id);
         if self.queue.front().is_some_and(owns) {
             self.reset_entry();
         }
-        let dropped = self
-            .queue
-            .iter()
-            .filter(|request| owns(request))
-            .map(|request| request.handle)
-            .collect();
         self.queue.retain(|request| !owns(request));
-        dropped
-    }
-
-    pub fn handles(&self) -> Vec<u64> {
-        self.queue.iter().map(|request| request.handle).collect()
-    }
-
-    /// Settles the ask {handle} names, wherever it sits in the queue, the way
-    /// a key settles the one on screen. `None` when it is already gone: the
-    /// user or another plugin answered first, or the run ended.
-    pub fn answer_by_handle(
-        &mut self,
-        handle: u64,
-        answer: PermissionAnswer,
-    ) -> Option<AnsweredRequest> {
-        let pos = self.queue.iter().position(|r| r.handle == handle)?;
-        if pos == 0 {
-            self.reset_entry();
-        }
-        let request = self.queue.remove(pos)?;
-        Some(AnsweredRequest {
-            handle,
-            id: request.id,
-            subagent_id: request.subagent_id,
-            answer,
-        })
     }
 
     pub(crate) fn is_asking(&self, id: &str) -> bool {
@@ -577,7 +266,6 @@ impl PermissionPrompt {
         let request = self.queue.pop_front()?;
         self.reset_entry();
         Some(AnsweredRequest {
-            handle: request.handle,
             id: request.id,
             subagent_id: request.subagent_id,
             answer,
@@ -588,13 +276,10 @@ impl PermissionPrompt {
         if !self.is_open() {
             return None;
         }
+        let (state, buffer) = (&mut self.state, &mut self.buffer);
         if is_ctrl(&key) && key.code == KeyCode::Char('c') {
             return Some(PermissionAnswer::Deny);
         }
-        if self.view_key(key) {
-            return None;
-        }
-        let (state, buffer) = (&mut self.state, &mut self.buffer);
         if *state == PromptState::DenyEditing {
             return match key.code {
                 KeyCode::Enter => {
@@ -682,27 +367,19 @@ impl PermissionPrompt {
     }
 
     fn build_lines_with_caret(&self) -> (Vec<Line<'static>>, Option<FieldCaret>) {
-        let mut lines = self.header_lines();
-        lines.extend(self.scope_rows());
-        let (footer, field) = self.footer_lines_with_caret();
-        let field = field.map(|field| FieldCaret {
-            row: lines.len() + field.row,
-            ..field
-        });
-        lines.extend(footer);
-        (lines, field)
-    }
-
-    fn header_lines(&self) -> Vec<Line<'static>> {
         let Some(Request {
             tool,
+            scopes,
             subagent_id,
+            allow_scopes,
+            project_answers,
             reason,
             ..
         }) = self.queue.front()
         else {
-            return vec![];
+            return (vec![], None);
         };
+        let (state, buffer) = (&self.state, &self.buffer);
         let t = theme::current();
         let label_style = t.tool_dim;
         let value_style = Style::new().fg(t.foreground);
@@ -729,101 +406,14 @@ impl PermissionPrompt {
                 Span::styled(format!("{waiting} {QUEUED_NOTICE}"), t.item_desc),
             ]));
         }
-        lines
-    }
-
-    fn scope_rows(&self) -> Vec<Line<'static>> {
-        let Some(Request { tool, scopes, .. }) = self.queue.front() else {
-            return vec![];
-        };
-        let t = theme::current();
-        let shell = is_shell(tool);
-        let mut lines = Vec::new();
         for (i, s) in scopes.iter().enumerate() {
             let label = if i == 0 { "scope " } else { "    + " };
-            lines.extend(scope_lines(
-                label,
-                s,
-                shell,
-                t.tool_dim,
-                Style::new().fg(t.foreground),
-            ));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(label, label_style),
+                Span::styled(s.clone(), value_style),
+            ]));
         }
-        lines
-    }
-
-    /// The expanded body: a file write's preview when it has one, else every
-    /// scope, a bash one laid out one step per line, numbered by source line
-    /// and wrapped to {width}.
-    fn expanded_rows(&self, width: u16) -> Vec<Line<'static>> {
-        let Some(Request {
-            tool,
-            scopes,
-            preview,
-            preview_lines: cached,
-            ..
-        }) = self.queue.front()
-        else {
-            return vec![];
-        };
-        if let Some(preview) = preview {
-            let ready = highlight::is_ready();
-            let mut cached = cached.borrow_mut();
-            if cached
-                .as_ref()
-                .is_none_or(|(was_ready, _)| *was_ready != ready)
-            {
-                *cached = Some((ready, preview_lines(preview, ready)));
-            }
-            let lines = cached.as_ref().map(|(_, lines)| lines.clone());
-            return hang_wrap(lines.unwrap_or_default(), width);
-        }
-        let t = theme::current();
-        let shell = is_shell(tool);
-        let text = scopes
-            .iter()
-            .map(|s| if shell { format_command(s) } else { s.clone() })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let rows = highlighted_rows(&text, shell, Style::new().fg(t.foreground));
-        let digits = rows.len().to_string().len();
-        let gutter = digits + 3;
-        let avail = (width as usize).saturating_sub(gutter).max(1);
-        let mut lines = Vec::with_capacity(rows.len());
-        for (n, row) in rows.into_iter().enumerate() {
-            for (k, piece) in wrap_spans(row, avail).into_iter().enumerate() {
-                let number = if k == 0 {
-                    format!("  {:>digits$} ", n + 1)
-                } else {
-                    " ".repeat(gutter)
-                };
-                let mut spans = vec![Span::styled(number, t.tool_dim)];
-                spans.extend(piece);
-                lines.push(Line::from(spans));
-            }
-        }
-        lines
-    }
-
-    fn footer_lines(&self) -> Vec<Line<'static>> {
-        self.footer_lines_with_caret().0
-    }
-
-    /// The deny field's caret row counts from the footer's first line.
-    fn footer_lines_with_caret(&self) -> (Vec<Line<'static>>, Option<FieldCaret>) {
-        let Some(Request {
-            allow_scopes,
-            project_answers,
-            ..
-        }) = self.queue.front()
-        else {
-            return (vec![], None);
-        };
-        let (state, buffer) = (&self.state, &self.buffer);
-        let t = theme::current();
-        let label_style = t.tool_dim;
-        let value_style = Style::new().fg(t.foreground);
-        let mut lines = Vec::new();
 
         if !allow_scopes.is_empty() {
             for (i, g) in allow_scopes.iter().enumerate() {
@@ -895,25 +485,12 @@ impl PermissionPrompt {
                 lines.push(hint_line(DENY_GUIDANCE_HINTS));
             }
             PromptState::Normal => {
-                let (allow, deny) = if saved {
-                    (HINT_ALLOW_ROW, HINT_DENY_ROW)
+                let rows: &[&[(&str, &str)]] = if saved {
+                    &[HINT_ALLOW_ROW, HINT_DENY_ROW]
                 } else {
-                    (HINT_ALLOW_ROW_UNTRUSTED, HINT_DENY_ROW_UNTRUSTED)
+                    &[HINT_ALLOW_ROW_UNTRUSTED, HINT_DENY_ROW_UNTRUSTED]
                 };
-                // The deny row has a free column, so the toggle costs no row.
-                let toggle = self.expand_key.notation();
-                let toggle_hint = if self.expanded {
-                    COLLAPSE_HINT
-                } else {
-                    EXPAND_HINT
-                };
-                let mut deny = deny.to_vec();
-                deny.push((toggle.as_str(), toggle_hint));
-                let mut rows: Vec<&[(&str, &str)]> = vec![allow, &deny];
-                if self.expanded {
-                    rows.push(EXPANDED_NAV_ROW);
-                }
-                lines.extend(aligned_hint_rows(&rows));
+                lines.extend(aligned_hint_rows(rows));
             }
         }
         lines.push(Line::raw(""));
@@ -927,106 +504,26 @@ impl PermissionPrompt {
         if !self.is_open() {
             return None;
         }
-        let t = theme::current();
-        if !self.expanded {
-            let (lines, field) = self.build_lines_with_caret();
-            let lines_above = field
-                .as_ref()
-                .map(|field| lines[..field.row].to_vec())
-                .unwrap_or_default();
-            let inner = render_form(&t, TITLE, frame, area, lines, (0, 0));
-            let field = field?;
-            return painted_caret(
-                frame.buffer_mut(),
-                inner,
-                &field.caret,
-                wrapped_height(&lines_above, inner.width).into(),
-            );
-        }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(t.panel_border)
-            .title_top(Line::from(TITLE).left_aligned())
-            .title_style(t.panel_title);
-        let inner = block.inner(area);
-
-        let header = self.header_lines();
-        let (footer, field) = self.footer_lines_with_caret();
-        let [header_area, body_area, footer_area] = Layout::vertical([
-            Constraint::Length(wrapped_height(&header, inner.width)),
-            Constraint::Min(1),
-            Constraint::Length(wrapped_height(&footer, inner.width)),
-        ])
-        .areas(inner);
-
-        let body = self.expanded_rows(body_area.width);
-        let total = body.len().min(u16::MAX as usize) as u16;
-        self.total.set(total);
-        self.page.set(body_area.height);
-        let scroll = self.scroll.get().min(self.max_scroll());
-        self.scroll.set(scroll);
-
-        let block = if total > body_area.height {
-            let last = scroll.saturating_add(body_area.height).min(total);
-            block.title_top(Line::from(format!(" {}-{last}/{total} ", scroll + 1)).right_aligned())
-        } else {
-            block
-        };
-        frame.render_widget(block, area);
-        let style = Style::new().fg(t.foreground);
-        let wrapped = |lines| Paragraph::new(lines).style(style).wrap(FORM_WRAP);
-        let footer_above = field
+        let (lines, field) = self.build_lines_with_caret();
+        let lines_above = field
             .as_ref()
-            .map(|field| footer[..field.row].to_vec())
+            .map(|field| lines[..field.row].to_vec())
             .unwrap_or_default();
-        frame.render_widget(wrapped(header), header_area);
-        frame.render_widget(
-            Paragraph::new(body).style(style).scroll((scroll, 0)),
-            body_area,
-        );
-        frame.render_widget(wrapped(footer), footer_area);
+        let t = theme::current();
+        let inner = render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
         let field = field?;
-        painted_caret(
-            frame.buffer_mut(),
-            footer_area,
-            &field.caret,
-            wrapped_height(&footer_above, footer_area.width).into(),
-        )
+        let rows_above = Paragraph::new(lines_above)
+            .wrap(FORM_WRAP)
+            .line_count(inner.width);
+        painted_caret(frame.buffer_mut(), inner, &field.caret, rows_above)
     }
 
     pub fn height(&self, width: u16) -> u16 {
         let inner_width = width.saturating_sub(2);
-        let rows = if self.expanded {
-            let mut lines = self.header_lines();
-            lines.extend(self.footer_lines());
-            wrapped_height(&lines, inner_width)
-                .saturating_add(self.expanded_rows(inner_width).len() as u16)
-        } else {
-            wrapped_height(&self.build_lines(), inner_width)
-        };
-        rows.saturating_add(2)
+        let lines = self.build_lines();
+        let para = Paragraph::new(lines).wrap(FORM_WRAP);
+        para.line_count(inner_width) as u16 + 2
     }
-}
-
-fn default_expand_key() -> Key {
-    Key::parse(DEFAULT_PERMISSION_EXPAND_KEY).expect("default expand key parses")
-}
-
-fn parse_expand_key(notation: &str) -> Result<Key, String> {
-    let key = Key::parse(notation)?;
-    if key.is_reserved() {
-        return Err(format!("{notation} is reserved by the host"));
-    }
-    let event = KeyEvent::from(key);
-    if !event
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        && matches!(event.code, KeyCode::Char(c) if ANSWER_KEYS.contains(&c))
-    {
-        return Err(format!("{notation} already answers the prompt"));
-    }
-    Ok(key)
 }
 
 #[cfg(test)]
@@ -1040,14 +537,11 @@ mod tests {
     use maki_storage::trusted_folders::CanonicalFolder;
     use test_case::test_case;
 
-    use maki_agent::PermissionPreview;
-    use ratatui::text::Line;
-
     use super::{
-        COLLAPSE_HINT, CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
-        CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, EXPAND_HINT, Overlay,
-        PREVIEW_TRUNCATED, PermissionPrompt, ProjectAnswers, PromptState, QUEUED_NOTICE,
-        TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER, UNTRUSTED_NOTICE, theme,
+        CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
+        CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
+        ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
+        UNTRUSTED_NOTICE,
     };
 
     const MAIN_ID: &str = "id";
@@ -1055,25 +549,23 @@ mod tests {
     const SUB_AGENT: &str = "sub-2";
 
     fn open_with(prompt: &mut PermissionPrompt, project_answers: ProjectAnswers) {
-        let _ = prompt.push(
+        prompt.push(
             MAIN_ID.into(),
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
             project_answers,
             None,
-            None,
         );
     }
 
     fn push_subagent_ask(prompt: &mut PermissionPrompt) {
-        let _ = prompt.push(
+        prompt.push(
             SUB_ID.into(),
             ToolKey::native("read"),
             vec!["/tmp/x".into()],
             Some(SUB_AGENT.into()),
             ProjectAnswers::Saved,
-            None,
             None,
         );
     }
@@ -1096,50 +588,6 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .map(|span| span.content.as_ref())
             .collect()
-    }
-
-    fn row_texts(prompt: &PermissionPrompt) -> Vec<String> {
-        prompt
-            .build_lines()
-            .iter()
-            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect()
-    }
-
-    #[test]
-    fn bash_scope_gets_a_row_per_line_under_one_label() {
-        crate::highlight::warmup();
-        let mut prompt = PermissionPrompt::new();
-        let script = "for f in *.rs; do\n  echo \"$f\"\ndone";
-        let _ = prompt.push(
-            MAIN_ID.into(),
-            ToolKey::native("bash"),
-            vec![script.into()],
-            None,
-            ProjectAnswers::Saved,
-            None,
-            None,
-        );
-        let rows = row_texts(&prompt);
-        let at = rows.iter().position(|r| r.contains("scope ")).unwrap();
-        assert_eq!(rows[at], "  scope for f in *.rs; do");
-        assert_eq!(rows[at + 1], "          echo \"$f\"");
-        assert_eq!(rows[at + 2], "        done");
-    }
-
-    #[test]
-    fn non_bash_scope_stays_one_row() {
-        let mut prompt = PermissionPrompt::new();
-        let _ = prompt.push(
-            MAIN_ID.into(),
-            ToolKey::native("read"),
-            vec!["a\nb".into()],
-            None,
-            ProjectAnswers::Saved,
-            None,
-            None,
-        );
-        assert!(row_texts(&prompt).contains(&"  scope a\nb".to_owned()));
     }
 
     fn ctrl_c() -> KeyEvent {
@@ -1212,13 +660,12 @@ mod tests {
     #[test]
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
-        let _ = prompt.push(
+        prompt.push(
             MAIN_ID.into(),
             ToolKey::Wildcard,
             vec![],
             None,
             ProjectAnswers::Saved,
-            None,
             None,
         );
         assert!(prompt.is_open());
@@ -1351,14 +798,13 @@ mod tests {
     #[test_case(None ; "without_reason")]
     fn why_row_follows_reason(reason: Option<&str>) {
         let mut prompt = PermissionPrompt::new();
-        let _ = prompt.push(
+        prompt.push(
             MAIN_ID.into(),
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
             ProjectAnswers::Saved,
             reason.map(str::to_owned),
-            None,
         );
 
         let why_row = prompt.build_lines().iter().find_map(|line| {
@@ -1372,391 +818,5 @@ mod tests {
                 .then(|| text.trim_start()[WHY_LABEL.len()..].trim().to_owned())
         });
         assert_eq!(why_row.as_deref(), reason);
-    }
-
-    fn push_bash(prompt: &mut PermissionPrompt, command: &str) {
-        let _ = prompt.push(
-            MAIN_ID.into(),
-            ToolKey::native("bash"),
-            vec![command.into()],
-            None,
-            ProjectAnswers::Saved,
-            None,
-            None,
-        );
-    }
-
-    /// The drawn screen, one string per row with trailing blanks trimmed.
-    fn screen(prompt: &PermissionPrompt, width: u16, height: u16) -> Vec<String> {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|f| {
-                prompt.view(f, f.area());
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect()
-    }
-
-    fn has_row(rows: &[String], needle: &str) -> bool {
-        rows.iter().any(|r| r.contains(needle))
-    }
-
-    const LONG_LINES: usize = 40;
-
-    fn long_script() -> String {
-        (1..=LONG_LINES)
-            .map(|n| format!("echo line{n}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn collapsed_footer_offers_the_expand_key() {
-        let prompt = open_prompt();
-        let text = rendered(&prompt);
-        assert!(text.contains(&format!("  v {EXPAND_HINT}")), "{text}");
-    }
-
-    #[test]
-    fn expanded_view_numbers_the_formatted_command() {
-        let mut prompt = PermissionPrompt::new();
-        push_bash(&mut prompt, "cd a && make 'x | y' | tee log");
-        assert_eq!(answer(&mut prompt, key(KeyCode::Char('v'))), None);
-        assert!(prompt.expanded);
-
-        let rows = screen(&prompt, 60, 20);
-        assert!(has_row(&rows, "│  1 cd a &&"), "{rows:#?}");
-        assert!(has_row(&rows, "│  2   make 'x | y' |"), "{rows:#?}");
-        assert!(has_row(&rows, "│  3   tee log"), "{rows:#?}");
-        assert!(has_row(&rows, COLLAPSE_HINT), "{rows:#?}");
-    }
-
-    #[test]
-    fn expanded_view_wraps_long_lines_under_one_number() {
-        let mut prompt = PermissionPrompt::new();
-        push_bash(&mut prompt, &format!("echo {}", "x".repeat(50)));
-        prompt.handle_key(key(KeyCode::Char('v')));
-        let rows = prompt.expanded_rows(30);
-        let texts: Vec<String> = rows
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert!(texts.len() > 1, "{texts:#?}");
-        assert!(texts[0].starts_with("  1 echo "));
-        assert!(texts[1].starts_with("    x"), "{texts:#?}");
-        assert!(texts.iter().all(|t| t.chars().count() <= 30), "{texts:#?}");
-    }
-
-    #[test_case(KeyCode::Char('v') ; "toggle_key")]
-    #[test_case(KeyCode::Esc ; "esc")]
-    #[test_case(KeyCode::Char('q') ; "q")]
-    fn collapse_keys_close_the_expanded_view(code: KeyCode) {
-        let mut prompt = open_prompt();
-        prompt.handle_key(key(KeyCode::Char('v')));
-        assert_eq!(answer(&mut prompt, key(code)), None);
-        assert!(!prompt.expanded);
-        assert!(prompt.is_open());
-    }
-
-    #[test]
-    fn expanded_view_scrolls() {
-        let mut prompt = PermissionPrompt::new();
-        push_bash(&mut prompt, &long_script());
-        prompt.handle_key(key(KeyCode::Char('v')));
-        let (w, h) = (60, 16);
-
-        let rows = screen(&prompt, w, h);
-        assert!(has_row(&rows, " 1 echo line1"), "{rows:#?}");
-        assert!(!has_row(&rows, &format!("echo line{LONG_LINES}")));
-        let page = prompt.page.get();
-        assert!(page > 0 && (page as usize) < LONG_LINES);
-
-        prompt.handle_key(key(KeyCode::Char('j')));
-        prompt.handle_key(key(KeyCode::Down));
-        assert_eq!(prompt.scroll.get(), 2);
-        prompt.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(prompt.scroll.get(), 1);
-        prompt.handle_key(key(KeyCode::PageDown));
-        assert_eq!(prompt.scroll.get(), 1 + page);
-        prompt.handle_key(key(KeyCode::PageUp));
-        assert_eq!(prompt.scroll.get(), 1);
-
-        prompt.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
-        assert_eq!(prompt.scroll.get(), LONG_LINES as u16 - page);
-        let rows = screen(&prompt, w, h);
-        assert!(
-            has_row(&rows, &format!("echo line{LONG_LINES}")),
-            "{rows:#?}"
-        );
-        assert!(has_row(&rows, &format!("/{LONG_LINES} ")), "{rows:#?}");
-
-        prompt.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(
-            prompt.scroll.get(),
-            LONG_LINES as u16 - page,
-            "clamped at the bottom"
-        );
-        prompt.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(prompt.scroll.get(), 0);
-    }
-
-    #[test]
-    fn answers_still_work_while_expanded() {
-        let mut prompt = open_prompt();
-        prompt.handle_key(key(KeyCode::Char('v')));
-        assert_eq!(
-            answer(&mut prompt, key(KeyCode::Char('y'))),
-            Some(PermissionAnswer::AllowOnce)
-        );
-    }
-
-    /// A deny reason takes every letter, scroll and toggle keys included.
-    #[test]
-    fn deny_reason_typed_while_expanded_keeps_its_letters() {
-        let mut prompt = open_prompt();
-        prompt.handle_key(key(KeyCode::Char('v')));
-        prompt.handle_key(key(KeyCode::Char('n')));
-        for c in "vjqg".chars() {
-            prompt.handle_key(key(KeyCode::Char(c)));
-        }
-        assert_eq!(prompt.buffer.value(), "vjqg");
-        assert!(prompt.expanded);
-        prompt.handle_key(key(KeyCode::Esc));
-        assert_eq!(prompt.state, PromptState::Normal);
-        assert!(prompt.expanded, "Esc leaves the reason, not the view");
-    }
-
-    #[test]
-    fn the_next_request_starts_collapsed() {
-        let mut prompt = open_prompt();
-        push_subagent_ask(&mut prompt);
-        prompt.handle_key(key(KeyCode::Char('v')));
-        prompt.handle_key(key(KeyCode::Char('y')));
-        assert!(prompt.is_open());
-        assert!(!prompt.expanded);
-    }
-
-    fn push_preview(prompt: &mut PermissionPrompt, tool: &str, preview: PermissionPreview) {
-        let _ = prompt.push(
-            MAIN_ID.into(),
-            ToolKey::native(tool),
-            vec![preview.path().to_owned()],
-            None,
-            ProjectAnswers::Saved,
-            None,
-            Some(preview),
-        );
-        prompt.handle_key(key(KeyCode::Char('v')));
-    }
-
-    fn row_strings(lines: &[Line<'static>]) -> Vec<String> {
-        lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect()
-    }
-
-    fn write_preview(content: &str, truncated: bool) -> PermissionPreview {
-        PermissionPreview::Write {
-            path: "/p/main.rs".into(),
-            content: content.into(),
-            append: false,
-            truncated,
-        }
-    }
-
-    #[test]
-    fn expanded_write_shows_the_numbered_highlighted_content() {
-        crate::highlight::warmup();
-        let mut prompt = PermissionPrompt::new();
-        push_preview(
-            &mut prompt,
-            "write",
-            write_preview("fn main() {\n    run();\n}\n", false),
-        );
-        let lines = prompt.expanded_rows(60);
-        let rows = row_strings(&lines);
-        assert_eq!(rows[0], "  write /p/main.rs", "{rows:#?}");
-        assert_eq!(rows[1], "  1 fn main() {", "{rows:#?}");
-        assert_eq!(rows[2], "  2     run();", "{rows:#?}");
-        assert_eq!(rows[3], "  3 }", "{rows:#?}");
-        let styles: std::collections::HashSet<_> =
-            lines[1].spans.iter().skip(2).map(|s| s.style).collect();
-        assert!(styles.len() > 1, "highlighted as rust: {:?}", lines[1]);
-        assert!(!rows.iter().any(|r| r.contains(PREVIEW_TRUNCATED)));
-    }
-
-    #[test]
-    fn expanded_edit_shows_each_replacement_as_a_coloured_diff() {
-        crate::highlight::warmup();
-        let mut prompt = PermissionPrompt::new();
-        push_preview(
-            &mut prompt,
-            "multiedit",
-            PermissionPreview::Edit {
-                path: "/p/main.rs".into(),
-                edits: vec![
-                    maki_agent::PreviewEdit {
-                        old: "let a = 1;".into(),
-                        new: "let a = 2;".into(),
-                    },
-                    maki_agent::PreviewEdit {
-                        old: "old_call();".into(),
-                        new: "new_call();".into(),
-                    },
-                ],
-                truncated: true,
-            },
-        );
-        let lines = prompt.expanded_rows(60);
-        let rows = row_strings(&lines);
-        assert_eq!(rows[0], "  edit /p/main.rs", "{rows:#?}");
-        assert!(rows.contains(&"  edit 1/2".to_owned()), "{rows:#?}");
-        assert!(rows.contains(&"  edit 2/2".to_owned()), "{rows:#?}");
-        let t = theme::current();
-        let sign_of = |needle: &str| {
-            let at = rows.iter().position(|r| r.contains(needle)).unwrap();
-            lines[at]
-                .spans
-                .iter()
-                .find(|s| s.content.trim() == "-" || s.content.trim() == "+")
-                .map(|s| (s.content.trim().to_owned(), s.style))
-                .unwrap()
-        };
-        let (removed, removed_style) = sign_of("let a = 1;");
-        let (added, added_style) = sign_of("let a = 2;");
-        assert_eq!(removed, "-");
-        assert_eq!(added, "+");
-        assert_eq!(removed_style.fg, t.code_block.patch(t.diff_old_sign).fg);
-        assert_eq!(added_style.fg, t.code_block.patch(t.diff_new_sign).fg);
-        assert!(has_row(&rows, "new_call();"), "{rows:#?}");
-        assert_eq!(rows.last().unwrap(), &format!("  {PREVIEW_TRUNCATED}"));
-    }
-
-    #[test]
-    fn a_preview_line_wraps_under_its_code_not_its_number() {
-        let mut prompt = PermissionPrompt::new();
-        push_preview(&mut prompt, "write", write_preview(&"x".repeat(50), false));
-        let rows = row_strings(&prompt.expanded_rows(30));
-        assert!(rows[1].starts_with("  1 x"), "{rows:#?}");
-        assert!(rows[2].starts_with("    x"), "{rows:#?}");
-        assert!(rows.iter().all(|r| r.chars().count() <= 30), "{rows:#?}");
-    }
-
-    #[test]
-    fn the_collapsed_view_still_names_only_the_file() {
-        let mut prompt = PermissionPrompt::new();
-        push_preview(&mut prompt, "write", write_preview("secret body", false));
-        prompt.handle_key(key(KeyCode::Char('v')));
-        assert!(!prompt.expanded);
-        let text = rendered(&prompt);
-        assert!(text.contains("/p/main.rs"), "{text}");
-        assert!(!text.contains("secret body"), "{text}");
-    }
-
-    #[test]
-    fn expanding_asks_for_more_height() {
-        let mut prompt = PermissionPrompt::new();
-        push_bash(&mut prompt, "a && b && c && d");
-        let collapsed = prompt.height(80);
-        prompt.handle_key(key(KeyCode::Char('v')));
-        assert!(prompt.height(80) > collapsed);
-    }
-
-    #[test_case("<C-e>", KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL), true ; "ctrl_key")]
-    #[test_case("x", key(KeyCode::Char('x')), true ; "letter")]
-    #[test_case("y", key(KeyCode::Char('v')), true ; "answer_key_keeps_default")]
-    #[test_case("<C-c>", key(KeyCode::Char('v')), true ; "reserved_key_keeps_default")]
-    #[test_case("<nope>", key(KeyCode::Char('v')), true ; "bad_notation_keeps_default")]
-    #[test_case("x", key(KeyCode::Char('v')), false ; "rebound_default_is_free")]
-    fn expand_key_follows_config(notation: &str, press: KeyEvent, expands: bool) {
-        let mut prompt = PermissionPrompt::new().with_expand_key(notation);
-        open_with(&mut prompt, ProjectAnswers::Saved);
-        prompt.handle_key(press);
-        assert_eq!(prompt.expanded, expands);
-    }
-
-    fn queue_main_and_subagent() -> (PermissionPrompt, u64, u64) {
-        let mut prompt = PermissionPrompt::new();
-        let main = prompt.push(
-            MAIN_ID.into(),
-            ToolKey::native("bash"),
-            vec!["execute".into()],
-            None,
-            ProjectAnswers::Saved,
-            None,
-            None,
-        );
-        let sub = prompt.push(
-            SUB_ID.into(),
-            ToolKey::native("read"),
-            vec!["/tmp/x".into()],
-            Some(SUB_AGENT.into()),
-            ProjectAnswers::Saved,
-            None,
-            None,
-        );
-        (prompt, main, sub)
-    }
-
-    #[test]
-    fn answer_by_handle_settles_a_queued_ask_and_leaves_the_front() {
-        let (mut prompt, _, sub) = queue_main_and_subagent();
-        let answered = prompt
-            .answer_by_handle(sub, PermissionAnswer::AllowOnce)
-            .unwrap();
-        assert_eq!(
-            (answered.id.as_str(), answered.subagent_id.as_deref()),
-            (SUB_ID, Some(SUB_AGENT))
-        );
-        let front = prompt.handle_key(key(KeyCode::Char('y'))).unwrap();
-        assert_eq!(front.id, MAIN_ID, "the ask on screen is still the user's");
-    }
-
-    #[test]
-    fn answer_by_handle_on_the_front_resets_what_the_user_was_typing() {
-        let (mut prompt, main, sub) = queue_main_and_subagent();
-        prompt.handle_key(key(KeyCode::Char('n')));
-        assert_eq!(prompt.state, PromptState::DenyEditing);
-        prompt
-            .answer_by_handle(main, PermissionAnswer::Deny)
-            .unwrap();
-        assert_eq!(prompt.state, PromptState::Normal);
-        assert_eq!(prompt.handles(), vec![sub]);
-    }
-
-    #[test]
-    fn the_second_answer_to_one_ask_loses() {
-        let (mut prompt, main, _) = queue_main_and_subagent();
-        prompt.handle_key(key(KeyCode::Char('y'))).unwrap();
-        assert!(
-            prompt
-                .answer_by_handle(main, PermissionAnswer::Deny)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn handles_are_unique_across_prompts() {
-        let (_, first, _) = queue_main_and_subagent();
-        let (_, second, _) = queue_main_and_subagent();
-        assert_ne!(first, second, "two sessions must never share a handle");
-    }
-
-    #[test]
-    fn drop_subagent_reports_the_asks_it_dropped() {
-        let (mut prompt, main, sub) = queue_main_and_subagent();
-        assert_eq!(prompt.drop_subagent(SUB_AGENT), vec![sub]);
-        assert_eq!(prompt.handles(), vec![main]);
     }
 }

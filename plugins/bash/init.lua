@@ -76,6 +76,8 @@ local FILE_TOOLS = {
       ["-l"] = true,
       ["-g"] = true,
       ["--glob"] = true,
+      ["-t"] = true,
+      ["--type"] = true,
     },
   },
   find = {
@@ -85,35 +87,52 @@ local FILE_TOOLS = {
   },
   ls = { tool = "list", flags = { ["-a"] = true, ["-A"] = true, ["-1"] = true } },
 }
+-- `rg x | head -20` is a search with a limit, which these tools take
+-- themselves.
+local TOOLS_WITH_LIMIT = { read = true, grep = true }
+-- What holds a few reads together without doing work of its own:
+-- `V=dir; cd "$V"; cat a; echo ---; cat b 2>/dev/null` is still two reads.
+local GLUE_COMMANDS = { echo = true, cd = true }
+local GLUE_TYPES = {
+  comment = true,
+  variable_assignment = true,
+  file_redirect = true,
+}
+local HEAD_SINK_PATTERNS = { "^head$", "^head%s+%-n%s*%d+$", "^head%s+%-%d+$" }
 local FLAG_PATTERN = "%s(%-%-?%w[%w%-]*)"
 local SHORT_FLAGS_PATTERN = "^%-(%w+)$"
 local WRITES_FILE_PATTERN = ">>?%s*[^&%s]"
 local DEV_NULL = "/dev/null"
 local FILE_TOOL_NOTE_HEAD = "[Use dedicated tools for files, not bash: "
-local FILE_TOOL_NOTE = FILE_TOOL_NOTE_HEAD .. "%s.]"
+local FILE_TOOL_NOTE = FILE_TOOL_NOTE_HEAD .. "%s. The command still ran.]"
 local FILE_TOOL_ITEM = "the %s tool instead of %s"
 
 local rtk_available
 local fallback_log_seq = 0
 
-local function unquote(s)
-  local q = s:sub(1, 1)
-  if (q == '"' or q == "'") and s:sub(-1) == q then
-    return s:sub(2, -2)
-  end
-  return s
-end
+-- A leading `cd` names a workdir only when the argument is a plain word.
+-- Redirects (`cd x 2>/dev/null && y` used to yield a cwd of `x 2>/dev/null`),
+-- globs, quotes or substitution say more than "a path", so the hint steps
+-- aside and bash runs the raw command. A quoted path loses the hint, which
+-- costs only the title's directory. The command itself still runs correctly.
+local CD_PLAIN_DIR = "^cd%s+([^<>&|;$`()*?%[%]{}\\%s\"']+)%s+&&%s+(.+)$"
+
+-- A Windows drive path is the one argument whose unquoted backslashes are
+-- literal: the prompt shows the cwd as `C:\...` and models copy it verbatim,
+-- while git-bash eats the backslashes and cmd.exe's `cd` does not cross
+-- drives, so this form must stay a hint instead of reaching a shell.
+local CD_DRIVE_DIR = "^cd%s+([%a]:\\[^<>&|;$`()*?%[%]{}%s\"']*)%s+&&%s+(.+)$"
 
 local function parse_cd_hint(input)
   if input.workdir then
     return input.command, input.workdir
   end
-  local rest = input.command:match("^cd%s+(.+)$")
-  if rest then
-    local dir, tail = rest:match("^(.-)%s+&&%s+(.+)$")
-    if dir and dir ~= "" then
-      return tail, unquote(dir)
-    end
+  local dir, tail = input.command:match(CD_PLAIN_DIR)
+  if not dir then
+    dir, tail = input.command:match(CD_DRIVE_DIR)
+  end
+  if dir then
+    return tail, dir
   end
   return input.command, nil
 end
@@ -378,31 +397,72 @@ local function file_tool_for(name, text)
   return spec.tool
 end
 
+local function command_name(command, source)
+  local name_node = command:field("name")[1]
+  return name_node and node_text(name_node, source)
+end
+
+local function file_tool_use(command, source)
+  local name = command_name(command, source)
+  local tool = name and file_tool_for(name, node_text(command, source))
+  return tool and { tool = tool, command = name }
+end
+
+local function head_limited_command(pipeline, source)
+  local commands = {}
+  for child in pipeline:iter_children() do
+    if child:named() then
+      commands[#commands + 1] = child
+    end
+  end
+  if #commands ~= 2 or commands[1]:type() ~= "command" or commands[2]:type() ~= "command" then
+    return nil
+  end
+  local sink = node_text(commands[2], source)
+  for _, pattern in ipairs(HEAD_SINK_PATTERNS) do
+    if sink:match(pattern) then
+      return commands[1]
+    end
+  end
+  return nil
+end
+
 -- Only a plain command that reads files counts. In a pipe the other side
--- does work no tool takes over (`cargo test | tail`, `cat f | jq .`), and
--- block forms and substitutions are scripting.
+-- does work no tool takes over (`cargo test | tail`, `cat f | jq .`), bar a
+-- `head` that only cuts the output. Block forms and substitutions are
+-- scripting. Returns false once the line holds such work: it needs bash
+-- anyway, so a note on the reads that ride along is noise.
 local function collect_file_tool_uses(node, source, uses)
   if redirect_rules_out_file_tool(node, source) then
-    return
+    return false
   end
   local kind = node:type()
-  if kind == "command" then
-    local name_node = node:field("name")[1]
-    local name = name_node and node_text(name_node, source)
-    local tool = name and file_tool_for(name, node_text(node, source))
-    if tool then
-      uses[#uses + 1] = { tool = tool, command = name }
-    end
-    return
+  if GLUE_TYPES[kind] then
+    return true
   end
-  if kind == "pipeline" or not WALK_THROUGH_TYPES[kind] then
-    return
+  if kind == "command" then
+    local use = file_tool_use(node, source)
+    uses[#uses + 1] = use
+    return use ~= nil or GLUE_COMMANDS[command_name(node, source)] == true
+  end
+  if kind == "pipeline" then
+    local limited = head_limited_command(node, source)
+    local use = limited and file_tool_use(limited, source)
+    if not (use and TOOLS_WITH_LIMIT[use.tool]) then
+      return false
+    end
+    uses[#uses + 1] = use
+    return true
+  end
+  if not WALK_THROUGH_TYPES[kind] then
+    return false
   end
   for child in node:iter_children() do
-    if child:named() then
-      collect_file_tool_uses(child, source, uses)
+    if child:named() and not collect_file_tool_uses(child, source, uses) then
+      return false
     end
   end
+  return true
 end
 
 local function file_tool_note(command, ctx)
@@ -411,8 +471,7 @@ local function file_tool_note(command, ctx)
     return nil
   end
   local uses = {}
-  collect_file_tool_uses(parser:parse()[1]:root(), command, uses)
-  if #uses == 0 then
+  if not collect_file_tool_uses(parser:parse()[1]:root(), command, uses) then
     return nil
   end
   local callable = {}

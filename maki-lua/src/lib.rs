@@ -13,7 +13,6 @@ pub mod language;
 mod loader;
 mod pack;
 pub(crate) mod plugin_permissions;
-mod plugin_status;
 mod runtime;
 pub mod session_snapshot;
 
@@ -34,12 +33,12 @@ pub use api::ui::marks::{
 };
 pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, SyntaxRule};
 pub use api::util::command::{
-    Anchor, Axis, Border, BuiltinAction, CANCEL_CANCELLED, CANCEL_IDLE, ChatItem, ChatItemStatus,
-    Dimension, Edge, FloatConfig, FloatConfigPatch, HintEntry, HintReader, HintSnapshot,
-    InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit, LuaCommandInfo,
-    LuaCommandReader, ModelRequest, NO_UI_ERR, PROMPT_QUEUED, PROMPT_STARTED, PlanActionOutcome,
-    PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry, SessionRequest, Split,
-    TaskRequest, TextEdit, TitlePos, UiAction, UiReply, WinCommand, WinEvent, WinView,
+    Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
+    FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
+    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, ModelRequest, NO_UI_ERR,
+    PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
+    SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply, WinCommand,
+    WinEvent, WinView,
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
@@ -73,6 +72,7 @@ pub mod test_support {
     use tokio::sync::mpsc::unbounded_channel;
 
     pub use crate::api::autocmd::content_omitted_message;
+    pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
@@ -159,19 +159,18 @@ pub mod test_support {
             })
         }
 
-        /// Next dispatched slash command as `(command, args, depth, session)`,
-        /// skipping other requests.
-        pub fn try_recv_command(&self) -> Option<(String, String, u8, Option<String>)> {
+        /// Next dispatched slash command as `(command, args, depth)`, skipping
+        /// other requests.
+        pub fn try_recv_command(&self) -> Option<(String, String, u8)> {
             while let Ok(req) = self.0.lock().unwrap().try_recv() {
                 if let Request::RunCommand {
                     command,
                     args,
                     depth,
-                    session,
                     ..
                 } = req
                 {
-                    return Some((command.to_string(), args, depth, session));
+                    return Some((command.to_string(), args, depth));
                 }
             }
             None

@@ -3,6 +3,7 @@ pub(crate) mod agent;
 pub(crate) mod r#async;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
+pub(crate) mod card;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
@@ -124,7 +125,6 @@ pub(crate) fn create_maki_global(
             permissions,
             permissions.clone(),
             Arc::clone(&plugin),
-            session::may_answer_for_user(permissions),
         )?,
     )?;
     maki.set(

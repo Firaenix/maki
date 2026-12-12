@@ -428,6 +428,15 @@ case("shift_note_says_how_far_the_lines_below_moved", function()
   eq(shift_note("a\r\nb\r\nc\r\n", "a\r\nc\r\n"), "lines after 2 shifted by -1")
 end)
 
+local last_line_note = require("edit_helpers").last_line_note
+
+case("last_line_note_names_the_last_line_a_range_took", function()
+  local content = "fn a() {\r\n    body();\r\n}\r\nfn b() {}\r\n"
+  eq(last_line_note(content, 1, 3), 'line 3 was "}"')
+  eq(last_line_note(content, 1, 2), 'line 2 was "body();"')
+  eq(last_line_note(content, 2, 2), nil)
+end)
+
 case("shift_note_is_silent_when_no_line_below_moved", function()
   local content = "aaa\nbbb\nccc\n"
   eq(shift_note(content, "aaa\nXXX\nccc\n"), nil)
@@ -452,6 +461,15 @@ case("replace_lines_accepts_a_line_as_read_cut_it", function()
   has(other_line, "at line 2")
 end)
 
+case("replace_lines_bare_cut_marker_matches_only_itself", function()
+  local content = "def f():\n    ...\nccc\n"
+  eq(replace_lines(content, 2, 2, "XXX", "..."), "def f():\nXXX\nccc\n")
+
+  local r, stale = replace_lines(content, 3, 3, "XXX", "...")
+  eq(r, nil)
+  has(stale, STALE_MSG)
+end)
+
 case("replace_lines_refuses_stale_line_numbers", function()
   local content = "aaa\nbbb\nccc\nbbb\nddd\n"
 
@@ -464,6 +482,9 @@ case("replace_lines_refuses_stale_line_numbers", function()
   local _, nearest_wins = replace_lines(content, 5, 5, "XXX", "bbb")
   has(nearest_wins, "at line 4")
 
+  local _, moved_past_a_prefix = replace_lines("})\nxxx\n}\n", 1, 1, "XXX", "}")
+  has(moved_past_a_prefix, "at line 3")
+
   local _, gone = replace_lines(content, 1, 1, "XXX", "zzz")
   has(gone, STALE_MSG)
   has(gone, "read the file again")
@@ -473,6 +494,22 @@ case("replace_lines_refuses_stale_line_numbers", function()
 
   local _, range_first = replace_lines(content, 9, 9, "XXX", "bbb")
   has(range_first, "out of range")
+end)
+
+case("replace_lines_mismatch_shows_where_long_lines_differ", function()
+  local shared = "- [ ] `ci/affected.sh` treats any `Cargo.lock` change"
+  local content = shared .. " as affecting everything\n" .. shared .. " às affecting nothing\n"
+
+  local _, prefix = replace_lines(content, 1, 1, "XXX", shared)
+  has(prefix, 'line 1 is "…` change as affecting everything", not "…` change"')
+  has(prefix, "only the start of that line")
+
+  local _, later = replace_lines(content, 1, 1, "XXX", shared .. " as affecting nothing")
+  has(later, 'is "…fecting everything", not "…fecting nothing"')
+  has(later, STALE_MSG)
+
+  local _, inside_a_char = replace_lines(content, 2, 2, "XXX", shared .. " ás affecting nothing")
+  has(inside_a_char, 'is "… change às affecting nothing", not "… change ás affecting nothing"')
 end)
 
 case("replace_lines_insert_mode", function()

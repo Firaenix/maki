@@ -9,8 +9,7 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
 use super::{blit, segment_color_to_lua};
 use crate::api::util::convert::TableExt;
-use crate::plugin_status::{ErrorSeam, record_callback_error};
-use crate::runtime::{TaskHandle, lock_cell, strip_traceback};
+use crate::runtime::{TaskHandle, lock_cell};
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
@@ -286,15 +285,9 @@ fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResu
         // Change callbacks fire inline from buf mutations, so they
         // must not yield or mutate this buffer.
         "change" => {
-            let vm = lua.clone();
             this.buf.set_on_change(move || {
                 if let Err(e) = callback.call::<()>(()) {
-                    record_callback_error(
-                        &vm,
-                        &callback,
-                        ErrorSeam::BufChange,
-                        strip_traceback(&e),
-                    );
+                    tracing::warn!(error = %e, "buf change callback failed");
                 }
             });
             track_slot(lua, HandlerSlot::Change(Arc::clone(&this.buf)));

@@ -1,7 +1,7 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. It bumps in exactly three
-//! places, one per transition: `start_run`, `cancel_run`, and
+//! places, one per transition: `start_run`, `handle_cancel`, and
 //! `AgentHandles::respawn`. Everything else only reads it.
 
 mod agent_events;
@@ -47,14 +47,15 @@ use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
-use crate::components::permission_prompt::{AnsweredRequest, PermissionPrompt};
+use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
-use crate::components::usage_modal::{UsageFetchState, UsageModal};
+use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -63,11 +64,12 @@ use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use maki_agent::permissions::{PermissionAnswer, PermissionManager, TaggedAnswer};
+use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
     SharedMessages, ToolPart,
 };
+use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -93,7 +95,7 @@ pub(crate) use crate::agent::QueuedMessage;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
-pub(crate) use mode::{Mode, PlanState, PlanTrigger};
+pub(crate) use mode::{Mode, PlanState};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 #[cfg(test)]
@@ -167,8 +169,6 @@ pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 pub(crate) const ALREADY_TRUSTED_MSG: &str = "this folder is already trusted";
 pub(crate) const TRUSTED_VACANT_MSG: &str =
     "Trusted this folder, project answers are saved from now on";
-pub(crate) const RESOLVED_BY_USER: &str = "user";
-pub(crate) const RESOLVED_BY_CANCEL: &str = "cancelled";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 const PACK_CHANGES_DECLINED: &str = "Package changes declined";
 pub(crate) const HELD_KEYS_DROPPED: &str =
@@ -253,6 +253,7 @@ enum KeyboardOwner {
     ModelPicker,
     LoginPicker,
     McpPicker,
+    Permissions,
     /// Nothing above holds the keyboard: the chat input, or the transcript of
     /// a tab with no input. It comes last because the command palette it
     /// answers is drawn under every modal above. Window bindings, global
@@ -567,6 +568,7 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
     pub(super) status_bar: StatusBar,
     pub status: Status,
@@ -609,7 +611,7 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
-    pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The model picked for this tab while its provider is still building.
     /// Until it lands a run starts on the old one, so the status bar shows
     /// both.
@@ -622,6 +624,10 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
+    /// Rules `/permissions` removed from a permissions file. Every tab kept a
+    /// session copy of each, so the event loop has to clear them from all tabs
+    /// before a reload hands the sessions over.
+    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -723,8 +729,8 @@ impl App {
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
-            permission_prompt: PermissionPrompt::new()
-                .with_expand_key(&ui_config.permission_expand_key),
+            permission_prompt: PermissionPrompt::new(),
+            permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
@@ -760,6 +766,7 @@ impl App {
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
+            saved_rule_removals: Vec::new(),
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -931,7 +938,7 @@ impl App {
     }
 
     fn plan_form_open(&self) -> bool {
-        self.state.mode == Mode::Plan && self.plan_form.is_visible()
+        self.plan_toggle_ready() && self.plan_form.is_visible()
     }
 
     fn plan_form_active(&self) -> bool {
@@ -962,16 +969,11 @@ impl App {
     /// Stores the clamped value rather than the typed one, so the status bar
     /// can never read `off` on a model that is really sending minimal effort.
     ///
-    /// With {persist} the value is also queued for disk here, and only here:
-    /// the next run seeds its sessions from it (`SessionDefaults`), the same
-    /// way the model is remembered. A clamp on model change is not the user's
-    /// choice, so it does not overwrite the file, and neither does a plugin
-    /// steering one tab.
-    pub(crate) fn set_thinking(
-        &mut self,
-        input: &str,
-        persist: bool,
-    ) -> Result<ThinkingConfig, String> {
+    /// The value is also queued for disk here, and only here: the next run
+    /// seeds its sessions from it (`SessionDefaults`), the same way the model
+    /// is remembered. A clamp on model change is not the user's choice, so it
+    /// does not overwrite the file.
+    pub(crate) fn set_thinking(&mut self, input: &str) -> Result<ThinkingConfig, String> {
         if !self.state.model.supports_thinking() {
             return Err(THINKING_UNSUPPORTED_MSG.into());
         }
@@ -985,10 +987,8 @@ impl App {
             .clamped(&self.state.model);
         self.state.pending_thinking = None;
         let stored = StoredThinking::from(self.state.thinking);
-        if persist {
-            self.storage_writer
-                .persist(move |dir| persist_thinking(dir, stored));
-        }
+        self.storage_writer
+            .persist(move |dir| persist_thinking(dir, stored));
         Ok(self.state.thinking)
     }
 
@@ -1428,6 +1428,7 @@ impl App {
         try_picker!(self.rewind_picker);
         try_picker!(self.model_picker);
         try_picker!(self.file_picker);
+        try_picker!(self.permissions_picker);
         let zone = self.zone_at(row, column)?.zone;
         self.scroll_zone(zone, delta);
         Some(zone)
@@ -1486,9 +1487,9 @@ impl App {
 
     /// The first holder of the keyboard, in [`KeyboardOwner`] order, answers
     /// the key. The plan form passes `<Tab>` on to the next holder. The chat
-    /// answers `<C-t>` on a ready plan, and the keys its command palette takes
-    /// when no other owner holds the keyboard. For every other key this
-    /// returns `None`, leaving it to the rest of [`Self::handle_key`].
+    /// answers `<C-t>` in plan mode between turns, and the keys its command
+    /// palette takes when no other owner holds the keyboard. For every other
+    /// key this returns `None`, leaving it to the rest of [`Self::handle_key`].
     fn dispatch_overlay(
         &mut self,
         key: KeyEvent,
@@ -1521,7 +1522,8 @@ impl App {
                     return Some(self.run_builtin(BuiltinAction::Background));
                 }
                 if let Some(answered) = self.permission_prompt.handle_key(key) {
-                    self.settle_permission(answered, RESOLVED_BY_USER);
+                    let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
+                    self.send_to_agent(answered.subagent_id.as_deref(), encoded);
                 }
                 Some(vec![])
             }
@@ -1667,6 +1669,10 @@ impl App {
                 }
                 McpPickerAction::Close => vec![],
             }),
+            KeyboardOwner::Permissions => {
+                let action = self.permissions_picker.handle_key(key);
+                Some(self.handle_permissions_action(action))
+            }
             KeyboardOwner::Chat => {
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
@@ -1764,8 +1770,10 @@ impl App {
         }
     }
 
+    /// While a turn runs the plan can still change under the form, and the
+    /// form would take the keys the user is typing for the agent.
     fn plan_toggle_ready(&self) -> bool {
-        self.state.mode == Mode::Plan && self.state.plan.is_ready()
+        self.state.mode == Mode::Plan && self.status != Status::Streaming
     }
 
     /// [`Self::run_action`] for a default key, which has no one to answer.
@@ -1826,8 +1834,14 @@ impl App {
                 let ready = self.plan_toggle_ready();
                 if ready && self.plan_form.is_visible() {
                     self.plan_form.hide();
-                } else if ready {
-                    self.open_prompt(|app| app.plan_form.toggle());
+                } else if ready && !self.offer_plan_revision() {
+                    // Nothing new on disk, so bring back the form for the plan
+                    // the user already saw.
+                    if self.state.plan.is_ready() {
+                        self.open_prompt(|app| app.plan_form.toggle());
+                    } else {
+                        self.flash(FLASH_NO_PLAN.into());
+                    }
                 }
                 ready
             }
@@ -1900,7 +1914,7 @@ impl App {
     /// 2. [`Self::dispatch_overlay`]: the holder of the keyboard, in
     ///    [`KeyboardOwner`] order, which includes the focused window,
     ///    [`Self::dispatch_focused_window`], and for the chat the `/` command
-    ///    list and `<C-t>` on a ready plan.
+    ///    list and `<C-t>` in plan mode between turns.
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
@@ -2528,27 +2542,10 @@ impl App {
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
-        self.close_all_overlays();
-        self.cancel_run()
-    }
-
-    /// A plugin's interrupt, the one a double Esc fires. `None` when no turn
-    /// is running, so there is nothing to cancel.
-    ///
-    /// Unlike the keys, this closes only the permission prompt: it belongs to
-    /// the turn being stopped, while a picker or a plugin window the user has
-    /// open is theirs and must survive a watchdog firing underneath it.
-    pub(crate) fn cancel_turn(&mut self) -> Option<Vec<Action>> {
-        (self.status == Status::Streaming).then(|| {
-            self.permission_prompt.close();
-            self.cancel_run()
-        })
-    }
-
-    fn cancel_run(&mut self) -> Vec<Action> {
         let cancelled_run = self.run_id;
         self.run_id += 1;
         self.retry_info = None;
+        self.close_all_overlays();
         self.finish_subagents(TaskOutcome::Cancelled, CANCELLED_TEXT);
         self.chats[MAIN_CHAT].auth_parked = false;
         self.shell.cancel_all();
@@ -2591,6 +2588,7 @@ impl App {
             KeyboardOwner::ModelPicker => &self.model_picker,
             KeyboardOwner::LoginPicker => &self.login_picker,
             KeyboardOwner::McpPicker => &self.mcp_picker,
+            KeyboardOwner::Permissions => &self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2614,6 +2612,7 @@ impl App {
             KeyboardOwner::ModelPicker => &mut self.model_picker,
             KeyboardOwner::LoginPicker => &mut self.login_picker,
             KeyboardOwner::McpPicker => &mut self.mcp_picker,
+            KeyboardOwner::Permissions => &mut self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2649,7 +2648,7 @@ impl App {
         if self.pack_review.is_open() {
             return Some(Attention::PackReview);
         }
-        if self.status != Status::Streaming && self.plan_form_open() {
+        if self.plan_form_open() {
             return Some(Attention::PlanReady);
         }
         self.float_mgr.needs_input().then_some(Attention::Question)
@@ -2672,51 +2671,11 @@ impl App {
     }
 
     pub fn close_all_overlays(&mut self) {
-        for handle in self.permission_prompt.handles() {
-            self.fire_permission_cancelled(handle);
-        }
         for owner in KeyboardOwner::iter() {
             if let Some(overlay) = self.overlay_mut(owner) {
                 overlay.close();
             }
         }
-    }
-
-    /// A plugin answering the ask {handle} names, racing the user at the
-    /// prompt. `false` when the ask is already settled, so the loser knows.
-    pub(crate) fn answer_permission(
-        &mut self,
-        handle: u64,
-        answer: PermissionAnswer,
-        plugin: &str,
-    ) -> bool {
-        let Some(answered) = self.permission_prompt.answer_by_handle(handle, answer) else {
-            return false;
-        };
-        self.settle_permission(answered, &format!("plugin:{plugin}"));
-        true
-    }
-
-    fn settle_permission(&mut self, answered: AnsweredRequest, by: &str) {
-        self.fire_session_event(HostEvent::PermissionResolved {
-            request_id: answered.handle,
-            decision: Some(if answered.answer.is_allow() {
-                "allow"
-            } else {
-                "deny"
-            }),
-            by,
-        });
-        let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
-        self.send_to_agent(answered.subagent_id.as_deref(), encoded);
-    }
-
-    fn fire_permission_cancelled(&self, handle: u64) {
-        self.fire_session_event(HostEvent::PermissionResolved {
-            request_id: handle,
-            decision: None,
-            by: RESOLVED_BY_CANCEL,
-        });
     }
 
     /// Every poller that feeds the screen, in one place and never in `view`;
@@ -2886,6 +2845,7 @@ impl App {
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),
             KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),
             KeyboardOwner::McpPicker => self.mcp_picker.handle_paste(text),
+            KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
                 if !self.dispatch_on_screen_windows(&pressed, turn)

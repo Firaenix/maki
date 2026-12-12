@@ -14,7 +14,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
-use super::{App, KeyboardOwner, Mode};
+use super::{App, KeyboardOwner};
 
 const PICKING_ARROW: &str = " → ";
 
@@ -64,7 +64,8 @@ impl App {
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
             | KeyboardOwner::LoginPicker
-            | KeyboardOwner::McpPicker => picker,
+            | KeyboardOwner::McpPicker
+            | KeyboardOwner::Permissions => picker,
             KeyboardOwner::Alert
             | KeyboardOwner::PackReview
             | KeyboardOwner::PlanForm
@@ -218,8 +219,7 @@ impl App {
     }
 
     fn render_background(&self, frame: &mut Frame) {
-        let bg =
-            Block::default().style(ratatui::style::Style::new().bg(theme::current().background));
+        let bg = Block::new().style(ratatui::style::Style::new().bg(theme::current().background));
         bg.render(frame.area(), frame.buffer_mut());
     }
 
@@ -271,7 +271,7 @@ impl App {
                 layout.bottom_area
             };
             let hint = Line::from(Span::styled(NO_INPUT_TAB_HINT, theme::current().tool_dim));
-            let sep = Block::default()
+            let sep = Block::new()
                 .borders(Borders::TOP)
                 .border_style(self.separator_style())
                 .title_top(hint.right_aligned());
@@ -286,7 +286,8 @@ impl App {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
             let placeholder = self.input_placeholder();
-            let panel_hint = (self.state.mode == Mode::Plan)
+            let panel_hint = self
+                .plan_toggle_ready()
                 .then(|| self.plan_form.hint_line())
                 .flatten()
                 .or_else(|| self.lua_hint_line());
@@ -370,6 +371,12 @@ impl App {
         if self.mcp_picker.is_open() {
             record(KeyboardOwner::McpPicker, self.mcp_picker.view(frame, full));
         }
+        if self.permissions_picker.is_open() {
+            record(
+                KeyboardOwner::Permissions,
+                self.permissions_picker.view(frame, full),
+            );
+        }
 
         (overlay_rect, picker_caret)
     }
@@ -396,7 +403,7 @@ impl App {
                 total: &self.state.token_usage,
                 total_cost: self.state.cost,
                 total_list_cost: self.state.subsidised_list_cost,
-                by_model: self.state.session.usage_by_model(),
+                by_model: self.state.session.usage_by_spec(),
                 model: &self.state.model,
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,
@@ -425,6 +432,7 @@ impl App {
         let opts = chat.opts.unwrap_or(RequestOptions {
             thinking: self.state.thinking.shown(&self.state.model),
             fast: self.state.fast,
+            ..Default::default()
         });
         let (mode_label, mode_style) = self.mode_label();
         let picking = self

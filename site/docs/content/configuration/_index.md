@@ -83,7 +83,6 @@ All fields are optional. Typos in field names cause an error right away.
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
-| `permission_expand_key` | String | `v` | - | Key that expands the permission prompt into a scrollable, highlighted view of the full command, or of the content a write or edit would put on disk, in `maki.keymap` notation, e.g. `v` or `<C-e>` |
 
 ### `ui.theme`
 
@@ -153,6 +152,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
+| `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart |
 
 ### `provider`
 
@@ -360,6 +360,7 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `max_line_bytes` | integer | `500` | 80 | Truncate lines the model sees at this many bytes. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
+| `max_single_line_bytes` | integer | `8192` | 80 | Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut. |
 
 ### `plugins.skill`
 
@@ -373,12 +374,16 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
+| `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
+| `live_lines` | integer | `4` | 1 | Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
 
 ### `plugins.webfetch`
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
+| `max_inline_bytes` | integer | `32768` | 1024 | A page longer than this is saved to a file, and the model gets its outline to read from. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `max_response_bytes` | integer | `5242880` | 1024 | Stop reading a response after this many bytes, at most 64 MiB. |

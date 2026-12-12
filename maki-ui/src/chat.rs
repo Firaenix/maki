@@ -2,7 +2,6 @@
 //! highlighted, missing outputs fall back to plain text from `ToolResult`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,7 +17,7 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
-use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
+use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
@@ -151,8 +150,12 @@ impl Chat {
         self.messages_panel.task_id()
     }
 
-    pub(crate) fn request_restores(&self, items: Vec<maki_lua::RestoreItem>) {
-        self.messages_panel.request_restores(items);
+    pub(crate) fn request_restores(&mut self) {
+        self.messages_panel.request_restores();
+    }
+
+    pub(crate) fn defer_restores(&mut self) {
+        self.messages_panel.defer_restores();
     }
 
     pub(crate) fn task_id_or_main(&self) -> Arc<str> {
@@ -205,7 +208,7 @@ impl Chat {
         self.messages_panel.set_restore_channel(event_tx);
     }
 
-    pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
+    pub fn handle_event(&mut self, event: AgentEvent) -> ChatEventResult {
         match event {
             AgentEvent::ThinkingDelta { text } => {
                 self.messages_panel.clear_prompt_progress();
@@ -215,6 +218,7 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.text_delta(&text);
             }
+            AgentEvent::ProgressUpdate { text } => self.messages_panel.progress_update(text),
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
             AgentEvent::ToolStart(e) => {
                 if !self.running_calls.iter().any(|call| call.id == e.id) {
@@ -229,19 +233,8 @@ impl Chat {
                 self.messages_panel.tool_output(&id, &content)
             }
             AgentEvent::ToolDone(e) => {
-                let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
-                let is_full_write = &*e.tool == WRITE_TOOL_NAME;
                 self.running_calls.retain(|call| call.id != e.id);
                 self.messages_panel.tool_done(*e);
-                if let Some(pp) = plan_write {
-                    let content = if is_full_write {
-                        std::fs::read_to_string(pp).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    self.messages_panel
-                        .push(DisplayMessage::plan(content, pp.display().to_string()));
-                }
             }
             AgentEvent::TurnComplete(turn) => {
                 for block in turn.message.content {
@@ -782,10 +775,9 @@ pub fn history_to_display(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
-) -> (Vec<DisplayMessage>, Vec<maki_lua::RestoreItem>) {
+) -> Vec<DisplayMessage> {
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
-    let mut restore_items: Vec<maki_lua::RestoreItem> = Vec::new();
     for item in display_order(messages) {
         let msg = match item {
             DisplayItem::Message(msg) => msg,
@@ -835,9 +827,17 @@ pub fn history_to_display(
                                 vec![source.clone()],
                             ));
                         }
-                        ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            display
-                                .push(DisplayMessage::new(DisplayRole::Thinking, thinking.clone()));
+                        ContentBlock::Thinking {
+                            thinking,
+                            progress_update,
+                            ..
+                        } if !thinking.is_empty() => {
+                            let role = if *progress_update {
+                                DisplayRole::Assistant
+                            } else {
+                                DisplayRole::Thinking
+                            };
+                            display.push(DisplayMessage::new(role, thinking.clone()));
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -871,33 +871,6 @@ pub fn history_to_display(
                                 tool_call.as_deref().and_then(|tc| tc.start_annotation())
                             {
                                 append_annotation(&mut annotation, &ta);
-                            }
-                            let output = stored
-                                .map(|o| o.as_text())
-                                .or_else(|| result_text.map(str::to_owned))
-                                .unwrap_or_default();
-                            let state = stored.and_then(|o| o.state().cloned());
-                            // Structured outputs (e.g. Diff) render natively
-                            // in Rust with full fidelity; a Lua restore
-                            // snapshot would replace that with a poorer text
-                            // view.
-                            let rust_rendered =
-                                stored.is_some_and(|o| o.structured_display_text().is_some());
-                            if !rust_rendered {
-                                restore_items.push(maki_lua::RestoreItem {
-                                    tool: Arc::from(static_name),
-                                    tool_use_id: id.clone(),
-                                    output,
-                                    input: input.clone(),
-                                    is_error: status == ToolStatus::Error,
-                                    tool_output_lines: *tool_output_lines,
-                                    theme_gen: None,
-                                    clicks: Vec::new(),
-                                    state,
-                                    session_id: None,
-                                    task_id: None,
-                                    reason: maki_lua::RestoreReason::Load,
-                                });
                             }
                             display.push(DisplayMessage {
                                 role: DisplayRole::Tool(Box::new(ToolRole {
@@ -933,7 +906,7 @@ pub fn history_to_display(
             }
         }
     }
-    (display, restore_items)
+    display
 }
 
 fn task_notice(
@@ -961,6 +934,8 @@ pub(crate) fn restore_item_for(
     };
     let input = msg.tool_raw_input.as_deref()?;
     let stored = msg.tool_output.as_deref()?;
+    // Rust draws structured outputs like a diff in full, and a Lua snapshot
+    // would swap that for a poorer text view.
     if stored.structured_display_text().is_some() {
         return None;
     }
@@ -998,22 +973,20 @@ fn build_loaded_tool(
         }
         None => {
             let result = result_text.unwrap_or("");
-            let annotation = if !result.is_empty() {
-                ToolOutput::Plain(result.into()).annotation()
-            } else {
-                None
-            };
             if result.is_empty() {
-                (summary.to_owned(), 0, None, annotation)
-            } else {
-                let tr = truncate_output(result, tool_output_lines.get(tool));
-                (
-                    format!("{}\n{}", summary, tr.kept),
-                    tr.skipped,
-                    None,
-                    annotation,
-                )
+                return (summary.to_owned(), 0, None, None);
             }
+            // Kept like `tool_done` keeps it, so a restore can be built from
+            // this message when it scrolls into view.
+            let output = Arc::new(ToolOutput::Plain(result.into()));
+            let annotation = output.annotation();
+            let tr = truncate_output(result, tool_output_lines.get(tool));
+            (
+                format!("{summary}\n{}", tr.kept),
+                tr.skipped,
+                Some(output),
+                annotation,
+            )
         }
     }
 }
@@ -1103,7 +1076,7 @@ mod tests {
             content: vec![ContentBlock::Image { source: image() }],
             ..Default::default()
         };
-        let (display, _) = history_to_display(
+        let display = history_to_display(
             &[
                 Message::user_with_images(text.into(), vec![image()]),
                 hidden,
@@ -1141,25 +1114,23 @@ mod tests {
     fn turn_complete_delivers_images_without_replaying_text(text: &str) {
         let mut chat = chat();
         text_delta(&mut chat, text);
-        chat.handle_event(
-            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-                message: Message {
-                    role: Role::Assistant,
-                    content: vec![
-                        ContentBlock::Text { text: text.into() },
-                        ContentBlock::Image { source: image() },
-                    ],
-                    ..Default::default()
-                },
-                usage: Default::default(),
-                model: String::new(),
-                cost: None,
-                subsidised_list_cost: None,
-                context_size: None,
-                context_window: 0,
-            })),
-            None,
-        );
+        chat.handle_event(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text { text: text.into() },
+                    ContentBlock::Image { source: image() },
+                ],
+                ..Default::default()
+            },
+            usage: Default::default(),
+            model: String::new(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+        })));
         let image_index = usize::from(!text.is_empty());
         assert_eq!(chat.message_count(), image_index + 1);
         if !text.is_empty() {
@@ -1206,13 +1177,6 @@ mod tests {
             written_path,
             backgrounded: false,
         }))
-    }
-
-    fn write_output(path: &str) -> (ToolOutput, Option<String>) {
-        (
-            ToolOutput::Plain(format!("wrote 42 bytes to {path}").into()),
-            Some(path.to_owned()),
-        )
     }
 
     fn edit_output(path: &str) -> ToolOutput {
@@ -1262,19 +1226,16 @@ mod tests {
     }
 
     fn text_delta(chat: &mut Chat, text: &str) {
-        chat.handle_event(AgentEvent::TextDelta { text: text.into() }, None);
+        chat.handle_event(AgentEvent::TextDelta { text: text.into() });
     }
 
     #[test]
     fn tool_lifecycle() {
         let mut chat = chat();
-        chat.handle_event(tool_start("t1", "bash"), None);
+        chat.handle_event(tool_start("t1", "bash"));
         assert_eq!(chat.in_progress_count(), 1);
 
-        chat.handle_event(
-            tool_done("t1", "bash", ToolOutput::Plain("ok".into())),
-            None,
-        );
+        chat.handle_event(tool_done("t1", "bash", ToolOutput::Plain("ok".into())));
         assert_eq!(chat.in_progress_count(), 0);
     }
 
@@ -1285,72 +1246,18 @@ mod tests {
     fn a_call_a_plugin_allowed_is_marked_on_its_row_once() {
         const PLUGIN: &str = "automode";
         let mut chat = chat();
-        chat.handle_event(tool_start("t1", "code_execution"), None);
+        chat.handle_event(tool_start("t1", "code_execution"));
         for _ in 0..2 {
-            chat.handle_event(
-                AgentEvent::AllowedByPlugin {
-                    id: "t1".into(),
-                    plugin: PLUGIN.into(),
-                },
-                None,
-            );
+            chat.handle_event(AgentEvent::AllowedByPlugin {
+                id: "t1".into(),
+                plugin: PLUGIN.into(),
+            });
         }
         let row = chat.message_at(0).expect("the tool row");
         assert_eq!(
             row.annotation.as_deref(),
             Some(format!("{ALLOWED_BY} {PLUGIN}").as_str())
         );
-    }
-
-    #[test]
-    fn plan_write_renders_file_content() {
-        let mut chat = chat();
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
-
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path.as_path()));
-        let (output, wp) = write_output(plan_str);
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path.as_path()),
-        );
-
-        assert!(chat.last_message_is_plan());
-        let last = chat.last_message_text();
-        assert!(last.contains("# My Plan"));
-    }
-
-    #[test]
-    fn plan_write_ignores_different_path() {
-        let mut chat = chat();
-        let plan_path = Path::new("/plans/123.md");
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path));
-        let (output, wp) = write_output("src/main.rs");
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path),
-        );
-        assert!(!chat.last_message_is_plan());
-    }
-
-    #[test]
-    fn plan_edit_shows_path_only() {
-        let mut chat = chat();
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
-
-        chat.handle_event(tool_start("e1", "edit"), Some(plan_path.as_path()));
-        chat.handle_event(
-            tool_done("e1", "edit", edit_output(plan_str)),
-            Some(plan_path.as_path()),
-        );
-
-        assert!(chat.last_message_is_plan());
-        assert!(chat.last_message_text().is_empty());
     }
 
     #[test]
@@ -1363,9 +1270,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default())
-                .0
-                .is_empty()
+            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).is_empty()
         );
     }
 
@@ -1373,7 +1278,7 @@ mod tests {
     #[test_case(Message::context_update("<context-update>Date is now tomorrow.</context-update>".into(), Default::default()) ; "context_update")]
     fn history_hides_host_messages_but_keeps_the_prompt(host: Message) {
         let msgs = vec![host, Message::user(USER_TEXT.into())];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
             .map(|d| (d.role.clone(), d.text.as_str()))
@@ -1396,8 +1301,7 @@ mod tests {
         let saved = serde_json::to_string(&[observation, next]).unwrap();
         let restored: Vec<Message> = serde_json::from_str(&saved).unwrap();
 
-        let display =
-            history_to_display(&restored, &empty_outputs(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&restored, &empty_outputs(), &ToolOutputLines::default());
 
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
@@ -1430,8 +1334,7 @@ mod tests {
             &[observation],
             &empty_outputs(),
             &ToolOutputLines::default(),
-        )
-        .0;
+        );
 
         assert_eq!(
             display[0]
@@ -1472,7 +1375,7 @@ mod tests {
             "output",
             is_error,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
     }
@@ -1504,7 +1407,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
         assert_eq!(display.len(), 4);
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Assistant);
@@ -1552,7 +1455,7 @@ mod tests {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
             let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
-            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default()).0;
+            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
                 discriminant,
@@ -1575,7 +1478,7 @@ mod tests {
             false,
         );
         let outputs = HashMap::from([("t1".into(), Arc::new(write_output))]);
-        let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
         assert!(display[0].annotation.is_some());
     }
 
@@ -1589,7 +1492,7 @@ mod tests {
             &joined,
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
         let line_count = display[0].text.lines().count();
         assert!(
             line_count < long_output.len(),
@@ -1605,13 +1508,17 @@ mod tests {
             "1: fn main() {}",
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).0;
-        assert!(display[0].tool_output.is_none());
+        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        assert!(matches!(
+            display[0].tool_output.as_deref(),
+            Some(ToolOutput::Plain(_))
+        ));
         assert!(display[0].text.contains("fn main"));
     }
 
-    #[test]
-    fn history_to_display_thinking_blocks() {
+    #[test_case(false, DisplayRole::Thinking ; "reasoning")]
+    #[test_case(true, DisplayRole::Assistant ; "progress_update")]
+    fn history_to_display_thinking_blocks(progress_update: bool, role: DisplayRole) {
         let msgs = vec![Message {
             role: Role::Assistant,
             content: vec![
@@ -1619,6 +1526,7 @@ mod tests {
                     thinking: "reasoning".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update,
                 },
                 ContentBlock::Text {
                     text: "answer".into(),
@@ -1627,9 +1535,9 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default()).0;
+        let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default());
         assert_eq!(display.len(), 2);
-        assert_eq!(display[0].role, DisplayRole::Thinking);
+        assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
         assert_eq!(display[1].role, DisplayRole::Assistant);
     }
@@ -1679,11 +1587,23 @@ mod tests {
             false,
         );
         let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
-        let (_, items) = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
-        assert!(items.is_empty(), "Rust owns Diff rendering on restore");
-
-        let (_, items) = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
-        assert_eq!(items.len(), 1, "text-only history still restores via Lua");
+        let tol = ToolOutputLines::default();
+        let restorable = |outputs| {
+            history_to_display(&msgs, outputs, &tol)
+                .iter()
+                .filter_map(|msg| restore_item_for(msg, tol, RESTORE_THEME_GEN))
+                .count()
+        };
+        assert_eq!(
+            restorable(&outputs),
+            0,
+            "Rust owns Diff rendering on restore"
+        );
+        assert_eq!(
+            restorable(&empty_outputs()),
+            1,
+            "text-only history still restores via Lua"
+        );
     }
 
     #[test]
@@ -1716,23 +1636,17 @@ mod tests {
     fn compaction_started_flushes_prior_stream_once(automatic: bool) {
         let mut chat = chat();
         text_delta(&mut chat, REPLY_TEXT);
-        chat.handle_event(
-            AgentEvent::ThinkingDelta {
-                text: COMPACTION_THINKING.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::ThinkingDelta {
+            text: COMPACTION_THINKING.into(),
+        });
         if automatic {
-            chat.handle_event(
-                AgentEvent::AutoCompacting {
-                    context_size: 0,
-                    context_window: 0,
-                },
-                None,
-            );
+            chat.handle_event(AgentEvent::AutoCompacting {
+                context_size: 0,
+                context_window: 0,
+            });
         }
 
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
 
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
@@ -1755,27 +1669,21 @@ mod tests {
         expected: &str,
     ) {
         let mut chat = chat();
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
         text_delta(&mut chat, COMPACTION_SUMMARY);
-        chat.handle_event(
-            AgentEvent::ThinkingDelta {
-                text: COMPACTION_THINKING.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::ThinkingDelta {
+            text: COMPACTION_THINKING.into(),
+        });
         assert!(!chat.streaming_text_is_empty());
         assert!(!chat.streaming_thinking_is_empty());
 
-        chat.handle_event(
-            AgentEvent::CompactionDone {
-                context_size_before,
-                context_size_after,
-                context_window: 0,
-                summary: COMPACTION_SUMMARY.into(),
-                duration_ms,
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::CompactionDone {
+            context_size_before,
+            context_size_after,
+            context_window: 0,
+            summary: COMPACTION_SUMMARY.into(),
+            duration_ms,
+        });
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
         assert_eq!(
@@ -1799,10 +1707,10 @@ mod tests {
     #[test_case(AgentEvent::Done { usage: Default::default(), cost: None, list_cost: None, context_size: 0, context_window: 0, num_turns: 0, reason: DoneReason::Cancelled } ; "cancelled")]
     fn interrupted_compaction_has_no_success_notice(ending: AgentEvent) {
         let mut chat = chat();
-        chat.handle_event(AgentEvent::CompactionStarted, None);
+        chat.handle_event(AgentEvent::CompactionStarted);
         text_delta(&mut chat, COMPACTION_SUMMARY);
 
-        chat.handle_event(ending, None);
+        chat.handle_event(ending);
 
         assert!(chat.streaming_text_is_empty());
         assert_eq!(
@@ -1961,13 +1869,10 @@ mod tests {
     #[test_case(SteerKind::CompactContinued, COMPACT_CONTINUED_PREFIX ; "compact_continued")]
     fn steered_shows_one_prefixed_assistant_message(kind: SteerKind, prefix: &str) {
         let mut chat = chat();
-        chat.handle_event(
-            AgentEvent::Steered {
-                kind,
-                text: STEER_TEXT.into(),
-            },
-            None,
-        );
+        chat.handle_event(AgentEvent::Steered {
+            kind,
+            text: STEER_TEXT.into(),
+        });
         assert_eq!(chat.message_count(), 1);
         let text = chat.last_message_text();
         assert!(

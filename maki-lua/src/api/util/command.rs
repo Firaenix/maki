@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
-use maki_agent::permissions::PermissionAnswer;
-use maki_agent::{Envelope, ImageSource, SharedBuf, SubagentInfo, TaskEnd, Transcript};
+use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use strum::{EnumString, VariantNames};
@@ -48,9 +47,6 @@ pub struct LuaCommandInfo {
     /// this plugin's reach and pick the arguments.
     pub reach: PluginReach,
     pub max_args: usize,
-    /// Declared by the plugin: the handler only opens a picker or modal, so
-    /// a front end that cannot show one should not offer it.
-    pub interactive: bool,
 }
 
 #[derive(Clone, Default)]
@@ -214,7 +210,6 @@ pub(crate) struct CommandEntry {
     pub description: Arc<str>,
     pub reach: PluginReach,
     pub max_args: usize,
-    pub interactive: bool,
 }
 
 pub(crate) type CommandHandlerMap = HashMap<Arc<str>, HashMap<Arc<str>, CommandEntry>>;
@@ -229,7 +224,6 @@ pub(crate) fn publish_command_snapshot(map: &CommandHandlerMap, writer: &LuaComm
                 plugin: Arc::clone(plugin),
                 reach: entry.reach.clone(),
                 max_args: entry.max_args,
-                interactive: entry.interactive,
             })
         })
         .collect();
@@ -506,15 +500,6 @@ pub enum WinCommand {
     Close,
 }
 
-/// What `maki.session.prompt` answers: the text started a turn, or waits
-/// behind the one running.
-pub const PROMPT_STARTED: &str = "started";
-pub const PROMPT_QUEUED: &str = "queued";
-/// What `maki.session.cancel` answers: a turn was interrupted, or there was
-/// none to interrupt. Both are successes, so neither is a `(nil, err)`.
-pub const CANCEL_CANCELLED: &str = "cancelled";
-pub const CANCEL_IDLE: &str = "idle";
-
 pub enum SessionRequest {
     List,
     Live,
@@ -539,7 +524,6 @@ pub enum SessionRequest {
     Prompt {
         id: Option<String>,
         text: String,
-        images: Vec<ImageSource>,
     },
     Focus {
         id: String,
@@ -558,18 +542,6 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
-    /// Interrupts the running turn of the live session {id} names, or the
-    /// focused one. The UI replies [`CANCEL_CANCELLED`] or [`CANCEL_IDLE`].
-    Cancel {
-        id: Option<String>,
-    },
-    /// A plugin's answer to an open permission ask, racing the user at the
-    /// prompt. The UI replies whether this answer was the one that settled it.
-    AnswerPermission {
-        handle: u64,
-        answer: PermissionAnswer,
-        plugin: Arc<str>,
-    },
 }
 
 pub enum TaskRequest {
@@ -579,20 +551,13 @@ pub enum TaskRequest {
     Stop { id: String, session: String },
 }
 
-/// `session` names a live session; `None` is the focused one.
 pub enum ModelRequest {
-    Get {
-        session: Option<String>,
-    },
+    Get,
     Available,
     Set {
         spec: Option<String>,
         thinking: Option<String>,
         fast: Option<bool>,
-        session: Option<String>,
-        /// Whether a new spec also becomes the default the next `maki`
-        /// starts on and joins the recent list.
-        persist: bool,
     },
 }
 
@@ -920,15 +885,7 @@ pub enum UiAction {
         /// Checked on the UI side, since only the UI knows what each command
         /// can reach.
         caller: PluginReach,
-        /// Live session to run in; `None` is the focused one.
-        session: Option<String>,
         reply_tx: oneshot::Sender<Result<(), String>>,
-    },
-    /// Every slash command the focused session's palette offers to `caller`,
-    /// as a JSON array.
-    ListCommands {
-        caller: PluginReach,
-        reply_tx: oneshot::Sender<UiReply>,
     },
     /// An event from a subagent session a plugin opened on a chat session,
     /// which shows it as a task. A tab keeps its channels across `/new`, so
@@ -1065,7 +1022,6 @@ mod tests {
             description: Arc::from(desc),
             reach: PluginReach::new(PluginPermissions::trusted()),
             max_args: 0,
-            interactive: false,
         }
     }
 

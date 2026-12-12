@@ -481,13 +481,10 @@ Invalid UTF-8 in the returned text becomes U+FFFD.
 "full" when code such as `code_execution` made the call. Apply output limits
 only in compact mode.
 
-`ctx:messages(opts?)` returns the transcript of the agent that made the
-call, as `maki.session.messages` does: the main chat's for the main agent,
-the subagent's own inside a subagent, where `maki.session.messages` would
-read the main chat. It ends with the assistant message holding this call,
-whose result is not in yet. `opts.last` keeps only the newest `last`
-messages. It needs `session_read`, and answers `nil, err` outside a handler
-or in a run that keeps no transcript.
+`ctx:context_usage()` returns `{ size, window }`: the tokens the calling agent's
+context holds and that agent's own window, snapshotted when its run built
+the call's context. A subagent sees its own numbers, never the parent
+session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
 
 **Parameters:**
 
@@ -631,15 +628,8 @@ browsing memory files or toggling settings.
     handle an empty `opts.args` yourself.
   - `handler` (`function`) Required. Called when the user runs the command,
     with one opts table: `opts.args` is the raw
-    argument string (whitespace kept, may be empty),
-    `opts.fargs` is the same split into words, and
-    `opts.session` is the id of the session it runs
-    in.
-  - `interactive` (`boolean`) Optional, default false. Set it when the handler
-    only opens a picker or modal. `maki.api.list_commands`
-    reports it, so a front end that cannot show one
-    (a remote client, a headless session) can leave
-    the command out instead of running it to no effect.
+    argument string (whitespace kept, may be empty)
+    and `opts.fargs` is the same split into words.
 
 **Example:**
 
@@ -856,43 +846,10 @@ end
 
 ---
 
-### `maki.api.list_plugins()` {#maki-api-list_plugins}
-
-```lua
-maki.api.list_plugins()
-```
-
-List every plugin maki knows about, loaded or not, with what each one
-registered and the errors it raised recently.
-
-Covers bundled plugins (including disabled ones), installed packages
-(including disabled and never-activated `opt/` ones, and ones discovery
-refused), and `init.lua` files. `errors` keeps the 20 newest runtime
-errors, oldest first; `seam` names where the error surfaced: one of
-`"autocmd"`, `"command"`, `"keybind"`, `"defer_fn"`, `"async"`,
-`"job"`, `"cancel_hook"`, `"hint"`, `"header"`, `"describe"`,
-`"permission_scopes"`, `"start"`, `"restore"`, `"click"`,
-`"buf_change"`, `"plan_row"`, `"notify"`, `"watchdog"`, or the name
-of the slot a layer failed on.
-
-**Returns:** (`table[]`) Entries sorted by name: { name, source = "bundled"|"package"|"init", path?, enabled, loaded, load_error?, errors = { { t, seam, msg } }, commands = string[], tools = string[], autocmds = integer }.
-
-**Example:**
-
-```lua
-for _, p in ipairs(maki.api.list_plugins()) do
-  if p.load_error or #p.errors > 0 then
-    print(p.name, p.load_error or p.errors[#p.errors].msg)
-  end
-end
-```
-
----
-
 ### `maki.api.run_command()` {#maki-api-run_command}
 
 ```lua
-maki.api.run_command({cmdline}, {opts?})
+maki.api.run_command({cmdline})
 ```
 
 Runs a slash command by name, exactly as typing it in the input would.
@@ -916,19 +873,9 @@ A command outside the calling plugin's grants returns an error, and a few
 only run when you type them. [Commands](/docs/commands/#plugin-access)
 lists what each one needs.
 
-Pass `opts.session` to run it in a background tab instead of the focused
-one; a Lua handler sees that id as its own `opts.session`. Called without
-one from a command handler or a tool call, or from `maki.async.run` work
-they started, it stays in their session, so an alias sent to a background
-tab does not reset the one in view.
-
 **Parameters:**
 
 - `{cmdline}` (`string`) Command line, e.g. `"/new"` or `"/cd ~/src"`.
-- `{opts?}` (`table?`) Options:
-  - `session` (`string`) id of a live session. Defaults to the session the
-    calling command handler or tool call runs in, else the
-    focused one.
 
 **Returns:** (`boolean|nil`, `string|nil`) `true` once dispatched, or nil and an error message for an unknown or denied command.
 
@@ -950,41 +897,6 @@ maki.api.register_command({
 
 ---
 
-### `maki.api.list_commands()` {#maki-api-list_commands}
-
-```lua
-maki.api.list_commands()
-```
-
-Lists every slash command `maki.api.run_command` accepts from this
-plugin: built-ins, custom `/project:` and `/user:` commands, MCP
-prompts, and plugin commands, in the order the palette shows them.
-Commands outside the calling plugin's grants, and the few that only run
-when the user types them, are left out, so every entry here runs.
-
-Each entry is `{ name, description, source, plugin?, max_args,
-argument_hint?, interactive }`. `source` is `"builtin"`, `"custom"`,
-`"mcp"` or `"lua"`, and `plugin` names the plugin that registered a
-`"lua"` one. `max_args` is -1 for a command that takes any number of
-arguments. `interactive` marks commands that only open a picker or
-modal, such as `/model`, which do nothing useful when nobody is looking
-at the terminal; plugins declare it in `maki.api.register_command`.
-
-**Returns:** (`table[]|nil`, `string|nil`) The command entries, or nil and an error when no UI is attached.
-
-**Example:**
-
-```lua
-local cmds = maki.api.list_commands()
-for _, c in ipairs(cmds or {}) do
-  if not c.interactive then
-    print(c.name, c.source, c.description)
-  end
-end
-```
-
----
-
 ### `maki.api.create_autocmd()` {#maki-api-create_autocmd}
 
 ```lua
@@ -999,9 +911,8 @@ Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
 `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
 `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
 `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-`"ModeChanged"`, `"PermissionRequested"`, `"PermissionResolved"`, `"FileIndexReady"`,
-`"JobStart"` and `"JobExit"`. Plugins can also fire their own events with
-`exec_autocmds`.
+`"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
+events with `exec_autocmds`.
 
 Every host event carries `data.session_id` except `"FileIndexReady"`,
 which is about a directory rather than a session, and `"ModeChanged"`,
@@ -1039,9 +950,10 @@ name the session now running or focused. What each event adds:
 - `"CompactionDone"`: `data.context_size_before`,
   `data.context_size_after`, `data.context_window`, and `data.summary`,
   the text that replaced the history.
-- `"PlanReady"`: `data.path`, the absolute path of the plan file the
-  agent just wrote. Fires once per draft. Plan state is per session, so
-  pass `data.session_id` to `maki.plan.read`.
+- `"PlanReady"`: `data.path`, the absolute path of the plan file shown
+  for review. Fires each time a changed plan is shown, see
+  `maki.plan.read`. Plan state is per session, so pass `data.session_id`
+  to `maki.plan.read`.
 - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
   first focus at startup.
 - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
@@ -1097,15 +1009,6 @@ name the session now running or focused. What each event adds:
   and when the chat input gains or loses the keyboard, as when a picker
   opens. Use it to draw a mode indicator. Like `"InputChanged"`, it fires
   only with a UI.
-- `"PermissionRequested"`: `data.request_id`, the handle
-  `maki.session.answer_permission` takes, unique across the process, plus
-  `data.tool`, `data.scopes`, `data.tool_id` (empty for a call nested in
-  batch or code_execution), `data.subagent_id` and `data.reason` (why a
-  plugin escalated the call, if one did). Fires when the prompt opens,
-  so the prompt is already on screen while a plugin decides.
-- `"PermissionResolved"`: `data.request_id` and `data.by`: `"user"`,
-  `"plugin:<name>"`, or `"cancelled"` when the run that asked is gone.
-- `data.decision` (``"allow"` or `"deny"``) comes with every answer.
 - `"FileIndexReady"`: `data.root`, the absolute directory that was
   walked, `data.files`, how many paths the walk left, and `data.crashed`
   and `data.truncated`, the two ways that list is not the whole tree.
@@ -1129,9 +1032,8 @@ A subagent's run fires only `"TurnComplete"`, never tool or other turn
 events. `"TurnEnd"` fires once per turn of the main session. A manual
 `/compact` fires no `"TurnEnd"`.
 
-Drivers are not all caught up. `"TurnStart"`, `"PlanReady"`,
-`"PermissionRequested"` and `"PermissionResolved"` come from `maki-ui`
-only. `maki-acp` runs the agent on its own loop and does not
+Drivers are not all caught up. `"TurnStart"` and `"PlanReady"` come from
+`maki-ui` only. `maki-acp` runs the agent on its own loop and does not
 call the dispatcher yet, so plugins loaded under ACP receive no turn
 events. Everything else fires under `maki -p` and sdk mode as well.
 
@@ -1515,9 +1417,12 @@ maki.plan.read({opts?})
 Read the current plan state. Returns `{ mode, path, content, ready }`:
 - `mode` is `"plan"` or `"build"`.
 - `path` is the absolute plan path once the session has one, else `nil`.
-- `ready` is `true` once the agent has written the plan file.
+- `ready` is `true` once the user has been shown the plan for review. That
+  happens when the agent is done and the plan changed since it was last
+  shown, or on `<C-t>`. It stays `true` while later turns refine the plan.
 - `content` is the file contents, `nil` when the plan is not ready or the
-  read failed.
+  read failed. While a turn runs it may be half edited. Implementing uses
+  the file as it is at that moment, and shows it again first if it changed.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 
@@ -2023,7 +1928,7 @@ idle, so a session you only drop can stay open for the rest of the run.
 ### `Session:prompt()` {#Session-prompt}
 
 ```lua
-Session:prompt({message})
+Session:prompt({message}, {opts?})
 ```
 
 Send a message to the subagent and wait for its full response. The agent
@@ -2040,9 +1945,22 @@ keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
+With `view`, the host paints a live card of the run into that buffer: a
+status line, the latest calls and how they ended, and the last line the
+subagent wrote. Show it on the call's row with `ctx:live_buf()`. Make the
+buffer with `maki.ui.buf({ scratch = true })`, so it does not take the
+call's row before the card has anything to show. Handing the same buffer
+to the next prompt keeps the counts going. A run that ends well empties the
+buffer, so the call's reply can take the row. One that fails or is
+cancelled leaves its last frame there.
+
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
+- `{opts?}` (`table?`) Optional fields:
+  - `view` (`Buf?`) buffer from `maki.ui.buf` to paint the live card into.
+  - `lines` (`integer?`) lines under the status line, shared by the calls and
+    the streamed text. 1 to 12. Default: 4.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -3209,9 +3127,9 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
-- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `cut` lists every line it cut as `{ line, bytes }`: its number in the file and its full length. `count = false` stops reading after the page and leaves `total` nil.
 
-**Returns:** (`table?`, `string?`) `{ lines = string[], total = integer? }`, or nil plus an error message.
+**Returns:** (`table?`, `string?`) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message.
 
 **Example:**
 
@@ -3474,7 +3392,8 @@ List the contents of the directory at {path}.
 Each entry is a two-element array `{name, type}` where type is one of
 `"file"`, `"directory"`, `"link"`, or `"unknown"`. Follows symlinks.
 `name` is relative to {path}, so nested entries (`depth` > 1) keep their
-directory, as in `"tests/lib.rs"`.
+directory, as in `"tests/lib.rs"`. A nested directory that cannot be read
+is listed without its contents; an unreadable {path} is an error.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
@@ -3707,14 +3626,15 @@ Search file contents for a regex {pattern}. Returns structured matches
 grouped by file, similar to ripgrep output.
 
 Each result entry has a `path` and a list of `groups`. Each group contains
-`lines`, where every line has `line_nr`, `text`, and `is_match`.
+`lines`, where every line has `line_nr`, `text`, and `is_match`. A line
+`max_line_bytes` cut also has `cut = true`, and its `text` ends in `...`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{pattern}` (`string`) Regular expression to search for.
-- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`). `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
 
 **Returns:** (`table?`, `string?`, `table?`) Array of `{path, groups}` tables, or nil plus an error message. When `limit` cut results, a third value `{ groups, files }` counts the match groups left out and the files they came from.
 
@@ -3749,7 +3669,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{pattern}` (`string`) Regular expression to search for.
-- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`).
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches.
 
 **Returns:** (`table?`, `string?`) Array of `{path, matches}` tables for the files with a match, newest first, or nil plus an error message.
 
@@ -4613,11 +4533,11 @@ Without an interactive UI every function returns
 ### `maki.model.get()` {#maki-model-get}
 
 ```lua
-maki.model.get({opts?})
+maki.model.get()
 ```
 
-Reads a session's model, thinking level, and fast mode, the focused one
-unless `opts.session` names another. `thinking` comes back in the spelling `set` accepts, so a table from here
+Reads the focused session's model, thinking level, and fast mode.
+`thinking` comes back in the spelling `set` accepts, so a table from here
 can go straight back in.
 
 `thinking_options` lists named thinking choices, cheapest first, as
@@ -4637,11 +4557,6 @@ On the generic ladder, a model whose API has no adaptive mode leaves
 `adaptive` out and shows its fixed level.
 Declared effort fields keep `adaptive` separate because their fragments can
 differ from the provider fallback.
-
-**Parameters:**
-
-- `{opts?}` (`table?`) Options:
-  - `session` (`string`) id of a live session, defaults to the focused one.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, thinking,
   thinking_shown, thinking_options, fast, supports_thinking,
@@ -4682,33 +4597,24 @@ local specs = maki.model.available()
 ### `maki.model.set()` {#maki-model-set}
 
 ```lua
-maki.model.set({spec}, {opts?})
+maki.model.set({opts})
 ```
 
-Switches a session's model, thinking level, or fast mode, the focused one
-unless `opts.session` names another. Fields you leave out stay as they
-are, so this doubles as a thinking-only switch. Answers with the new
-state, in the same shape `get` returns.
-
-A new spec or thinking level also becomes what the next `maki` starts on,
-like picking it in `/model` or `/thinking`, unless `opts.persist` is
-false. Naming a session turns that off by default, since steering one tab
-is not choosing a default. `fast` is only ever remembered per session.
+Switches the focused session's model, thinking level, or fast mode. Fields
+you leave out stay as they are, so this doubles as a thinking-only switch.
+Answers with the new state, in the same shape `get` returns.
 
 Requires the `session_settings` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
-- `{spec}` (`string|table`) A model spec, or a table with any of:
+- `{opts}` (`string|table`) A model spec, or a table with any of:
   - `spec` (`string`) `"provider/id"`, as listed by `available()`;
   - `thinking` (`string|number`) `"off"`, `"adaptive"`, an effort level
 
   (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off;
 
   - `fast` (`boolean`) Anthropic fast mode.
-- `{opts?}` (`table?`) Options:
-  - `session` (`string`) id of a live session, defaults to the focused one.
-  - `persist` (`boolean`) remember a new spec and thinking level as the default; true unless `session` is set.
 
 **Returns:** (`table|nil`, `string|nil`) The new state, or nil and an error.
 
@@ -4718,7 +4624,6 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 maki.model.set("anthropic/claude-opus-4-6")
 maki.model.set({ spec = "zai/glm-5", thinking = "high" })
 maki.keymap.set({ "n", "i" }, "<M-t>", function() maki.model.set({ thinking = "" }) end)
-maki.model.set({ thinking = "high" }, { session = id })
 ```
 
 ---
@@ -5298,7 +5203,8 @@ it does for a built-in provider.
   `"resolve"` before the first request, `"refresh"` after a 401
   on the newest credentials, or `"reload"` to re-read stored
   credentials after a login or another maki process changed them.
-  Spend a refresh token only on `"refresh"`.
+  Spend a refresh token only on `"refresh"`. Failing with a 400
+  or 401 asks the user to log in again.
   Omitting `base_url` keeps the current one. A returned header
   replaces one maki or `openai.headers` sets.
 - `list_models` (`function`) `function(ctx)` returning model rows for a
@@ -6007,13 +5913,9 @@ Requires the `agent` and `session_write` [plugin permissions](#plugin-permission
 
 **Parameters:**
 
-- `{text}` (`string`) The prompt to send. Must not be blank unless images
-  are attached.
+- `{text}` (`string`) The prompt to send. Must not be blank.
 - `{opts?}` (`table?`) Optional fields: session (string) id of a live
-  session; defaults to the focused one. images (table) up to 8
-  `{ media_type, data }` entries, where media_type is "image/png",
-  "image/jpeg", "image/gif", or "image/webp" and data is base64 without
-  a `data:` prefix. Fails if the session's model has no vision support.
+  session; defaults to the focused one.
 
 **Returns:** (`string|nil`, `string|nil`) "started" or "queued", or nil and an error.
 
@@ -6021,36 +5923,6 @@ Requires the `agent` and `session_write` [plugin permissions](#plugin-permission
 
 ```lua
 local state, err = maki.session.prompt("run the tests", { session = id })
-maki.session.prompt("", { images = { { media_type = "image/png", data = png_b64 } } })
-```
-
----
-
-### `maki.session.cancel()` {#maki-session-cancel}
-
-```lua
-maki.session.cancel({opts?})
-```
-
-Interrupts the running turn of a live session, the way a double Esc does
-in the TUI: the agent stops, in-flight tools are cancelled and queued
-prompts are dropped.
-
-Requires the `agent` and `session_write` [plugin permissions](#plugin-permissions).
-
-**Parameters:**
-
-- `{opts?}` (`table?`) Optional fields: session (string) id of a live
-  session; defaults to the focused one.
-
-**Returns:** (`string|nil`, `string|nil`) "cancelled" if a turn was interrupted,
-  "idle" if the session had none running, or nil and an error.
-
-**Example:**
-
-```lua
-local state, err = maki.session.cancel({ session = id })
-if state == "cancelled" then maki.notify("turn stopped") end
 ```
 
 ---
@@ -6212,39 +6084,6 @@ if dir then
   maki.fs.mkdir(dir, { parents = true })
   maki.fs.write(maki.fs.joinpath(dir, "scratch.md"), text)
 end
-```
-
----
-
-### `maki.session.answer_permission()` {#maki-session-answer_permission}
-
-```lua
-maki.session.answer_permission({request_id}, {answer})
-```
-
-Answers an open permission prompt, racing the user at it. The prompt stays
-on screen until someone answers, and whichever answer lands first settles
-the call. A plugin may only allow or deny that one call, so nothing it
-answers records a rule. Answering for the user takes every permission in
-the plugin's `plugin.toml`.
-
-**Parameters:**
-
-- `{request_id}` (`integer`) The `request_id` of a `PermissionRequested` event.
-- `{answer}` (`table`) Required field: decision ("allow" or "deny").
-  Optional: guidance (string) the agent reads with a deny.
-
-**Returns:** (`boolean|nil`, `string|nil`) true if this answer settled the prompt,
-  false if the user or another plugin answered first, or nil and an error.
-
-**Example:**
-
-```lua
-maki.api.create_autocmd("PermissionRequested", {
-  callback = function(ev)
-    maki.session.answer_permission(ev.data.request_id, { decision = "deny" })
-  end,
-})
 ```
 
 
@@ -6525,6 +6364,7 @@ Invalid UTF-8 becomes U+FFFD.
 
 - `{html}` (`string`) HTML source text.
 - `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
 
 **Returns:** (`string?`, `string?`) Markdown text on success, or nil plus an error message.
 
@@ -6555,6 +6395,7 @@ Invalid UTF-8 becomes U+FFFD.
 
 - `{html}` (`string`) HTML source text.
 - `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
 
 **Returns:** (`string?`, `string?`) Plain text on success, or nil plus an error message.
 
@@ -7076,7 +6917,7 @@ end
 ### `Query:iter_captures()` {#Query-iter_captures}
 
 ```lua
-Query:iter_captures({node}, {source}, {start_row?}, {stop_row?})
+Query:iter_captures({node}, {source}, {start_row?}, {stop_row?}, {opts?})
 ```
 
 Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.
@@ -7087,6 +6928,7 @@ Iterates over every capture matched by this query. Each call to the returned ite
 - `{source}` (`string`) Source text the tree was parsed from.
 - `{start_row?}` (`integer`) Only match rows >= this value (0-based).
 - `{stop_row?}` (`integer`) Only match rows < this value (0-based).
+- `{opts?}` (`table`) `max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.
 
 **Returns:** (`function`) Iterator yielding (integer, Node, table, table, integer).
 
@@ -7104,7 +6946,7 @@ end
 ### `Query:iter_matches()` {#Query-iter_matches}
 
 ```lua
-Query:iter_matches({node}, {source}, {start_row?}, {stop_row?})
+Query:iter_matches({node}, {source}, {start_row?}, {stop_row?}, {opts?})
 ```
 
 Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.
@@ -7115,6 +6957,7 @@ Iterates over every full pattern match in this query. Each call to the returned 
 - `{source}` (`string`) Source text the tree was parsed from.
 - `{start_row?}` (`integer`) Only match rows >= this value (0-based).
 - `{stop_row?}` (`integer`) Only match rows < this value (0-based).
+- `{opts?}` (`table`) `max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.
 
 **Returns:** (`function`) Iterator yielding (integer, table, table, integer).
 

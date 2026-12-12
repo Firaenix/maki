@@ -477,7 +477,7 @@ impl App {
             BackgroundOutcome::Done
         };
         let (ending, text) = tab_ending(outcome);
-        chat.handle_event(event, None);
+        chat.handle_event(event);
         chat.mark_finished(ending, text);
         self.set_badge_outcome(&id, outcome);
     }
@@ -756,7 +756,6 @@ impl App {
     /// honours the stop.
     pub(crate) fn end_task(&mut self, id: &str, outcome: BackgroundOutcome) {
         let (ending, text) = tab_ending(outcome);
-        let mut dropped = Vec::new();
         for chat in &mut self.chats {
             let Some(task) = chat.task_id() else {
                 continue;
@@ -764,12 +763,9 @@ impl App {
             let started_by_it =
                 matches!(&chat.parent, Some(TaskParent::Started(call)) if **call == *id);
             if (**task == *id || started_by_it) && !chat.is_finished() {
-                dropped.extend(self.permission_prompt.drop_subagent(task));
+                self.permission_prompt.drop_subagent(task);
                 chat.end_early(ending, text);
             }
-        }
-        for handle in dropped {
-            self.fire_permission_cancelled(handle);
         }
         self.set_badge_outcome(id, outcome);
     }
@@ -1026,7 +1022,6 @@ mod tests {
             tool: ToolKey::native(SLOW_TOOL),
             scopes: vec![],
             reason: None,
-            preview: None,
         }));
         assert!(app.permission_prompt.is_open());
 
@@ -1070,7 +1065,6 @@ mod tests {
                     tool: ToolKey::native(SUB_TOOL),
                     scopes: vec![],
                     reason: None,
-                    preview: None,
                 },
             );
         }

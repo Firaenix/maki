@@ -20,6 +20,7 @@ use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
+use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
     HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
     ToolSource,
@@ -44,6 +45,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use maki_config::RawConfig;
+use maki_highlight::pool::{self, Lane};
 use maki_providers::Message;
 use maki_providers::plugin::DeclAuthority;
 use maki_storage::id::{MakiId, SessionRef};
@@ -53,6 +55,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::action::{ActionStore, clear_plugin_actions};
 use crate::api::agent::adopt_session;
 use crate::api::autocmd::AutocmdStore;
+use crate::api::card::owed_paints;
 use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
@@ -91,9 +94,6 @@ use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
     load_plugin_permissions,
-};
-use crate::plugin_status::{
-    ErrorSeam, PluginKind, PluginStatusStore, record_callback_error, record_error,
 };
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
@@ -138,7 +138,6 @@ pub const SLICE_WARN: Duration = Duration::from_secs(1);
 /// caps how long a task runs in total, this caps how long it starves the rest.
 pub(crate) const SLICE_KILL: Duration = Duration::from_secs(5);
 const UNKNOWN_PLUGIN: &str = "<unknown>";
-const HINT_NOT_STRING_MSG: &str = "prompt hint callback returned non-string";
 const UNKNOWN_LOCATION: &str = "?";
 /// Wall clock a cancelled handler gets before the host stops waiting for
 /// it. The watchdog alone never ends a task that parks in an await: it
@@ -158,15 +157,13 @@ pub(crate) const FALLBACK_SPENT_ERR: &str = "fallback already ran, or the key ha
 const EV_INPUT: &str = "input";
 /// Async tasks spawned during restore may spawn further tasks; cap the rounds.
 const RESTORE_SPAWN_ROUNDS: usize = 8;
-/// Keeps a buggy plugin's restore task from freezing the lua loop.
-const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
-/// Hard cap on one whole restore item. The watchdog interrupt only lands
-/// while Lua runs, so a restore parked on a never-resolving await would otherwise
-/// hold its gate slot forever and deadlock `gate.drain()` in the dispatcher.
-/// Generous on purpose: legit restores of heavy items take double-digit
-/// seconds on a loaded debug build, and a wrongly killed restore loses the
-/// tool's rendered output.
+/// Cap on one restore item, not counting its waits on the highlight thread.
+/// The watchdog interrupt only lands while Lua runs, so a restore parked on a
+/// never-resolving await would otherwise hold its gate slot forever and
+/// deadlock `gate.drain()` in the dispatcher. Generous on purpose: legit
+/// restores of heavy items take double-digit seconds on a loaded debug build,
+/// and a wrongly killed restore loses the tool's rendered output.
 const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
 const TURN_END_EVENT: &str = "TurnEnd";
 const ASK_FIELD: &str = "ask";
@@ -232,7 +229,7 @@ const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or slee
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
-const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message before you finish. Do not \
+const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message that wakes you. Do not \
      poll or sleep for it: continue other work or end your turn.";
 
 pub type LoadResult = Result<(), PluginError>;
@@ -567,8 +564,6 @@ pub enum Request {
         /// How many `maki.api.run_command` hops led here. It seeds the
         /// handler's [`Lineage::command_depth`], so an alias cycle runs out.
         depth: u8,
-        /// The chat it runs in, passed to the handler as `opts.session`.
-        session: Option<String>,
     },
     /// Session whose prompt is being built, if any; see `run_hint_callback`.
     CollectPromptSlots {
@@ -841,6 +836,11 @@ pub(crate) struct TaskCell {
     /// Set under a `maki.async.spawn` task and passed down to the runs it
     /// queues. [`TaskLifetime::Detached`] says why.
     detached: bool,
+    /// Session restores run in the background lane, so the screen they are
+    /// rebuilding never waits behind them.
+    lane: Lane,
+    /// Highlight waits in flight, see [`HighlightWait`].
+    highlight_waits: usize,
 }
 
 /// What a task passes down to the `maki.async.run` tasks it queues. It travels
@@ -902,6 +902,8 @@ impl TaskCell {
             lineage: Lineage::default(),
             user_action: false,
             detached: false,
+            lane: Lane::Foreground,
+            highlight_waits: 0,
         }
     }
 
@@ -915,9 +917,12 @@ impl TaskCell {
 
     /// The deadline that can still end the task. A moved call's subtree has
     /// none, and an `expire = "background"` one is held back until its move
-    /// attempt either moves the call or hands it back as a plain deadline.
+    /// attempt either moves the call or hands it back as a plain deadline. A
+    /// [`HighlightWait`] holds it back too.
     fn live_deadline(&self) -> Option<Instant> {
-        let held = self.moved() || self.deadline_expire == DeadlineExpire::Background;
+        let held = self.moved()
+            || self.deadline_expire == DeadlineExpire::Background
+            || self.highlight_waits > 0;
         self.deadline.filter(|_| !held)
     }
 
@@ -1459,6 +1464,59 @@ pub(crate) fn lock_cell(handle: &TaskHandle) -> std::sync::MutexGuard<'_, TaskCe
     handle.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Runs `f` on the highlight thread, in the lane of the task asking.
+pub(crate) async fn highlight_job<T: Send + 'static>(
+    lua: &Lua,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let wait = lua
+        .app_data_ref::<TaskHandle>()
+        .and_then(|handle| HighlightWait::start(&handle));
+    let lane = if wait.is_some() {
+        Lane::Background
+    } else {
+        Lane::Foreground
+    };
+    let value = pool::run_async(lane, f).await;
+    drop(wait);
+    value
+}
+
+/// Holds a background task's deadline while it waits on the highlight
+/// thread, then pushes it back by the wait. That wait always ends, it only
+/// runs long when a big restore queued ahead, and timing the task out for it
+/// would just throw its view away. Overlapping waits each push it, which only
+/// errs on the generous side.
+struct HighlightWait {
+    handle: TaskHandle,
+    started: Instant,
+}
+
+impl HighlightWait {
+    fn start(handle: &TaskHandle) -> Option<Self> {
+        let mut cell = lock_cell(handle);
+        if cell.lane != Lane::Background {
+            return None;
+        }
+        cell.highlight_waits += 1;
+        Some(Self {
+            handle: Arc::clone(handle),
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for HighlightWait {
+    fn drop(&mut self) {
+        let mut cell = lock_cell(&self.handle);
+        cell.highlight_waits -= 1;
+        if let Some(deadline) = cell.deadline.as_mut() {
+            *deadline += self.started.elapsed();
+        }
+        cell.deadline_changed.send_replace(());
+    }
+}
+
 /// Backs `maki.async.on_cancel`. An already cancelled task has no
 /// transition left for [`ScopedFuture::poll`] to ride, so it fires inline,
 /// and only after registering, so a raising hook is contained either way
@@ -1500,10 +1558,11 @@ fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReason) {
     }
     let reason = cut_reason(lua, handle, reason);
     for key in hooks {
-        if let Ok(func) = lua.registry_value::<Function>(&key)
-            && let Err(e) = func.call::<()>(reason)
+        if let Err(e) = lua
+            .registry_value::<Function>(&key)
+            .and_then(|f| f.call::<()>(reason))
         {
-            record_callback_error(lua, &func, ErrorSeam::CancelHook, strip_traceback(&e));
+            tracing::warn!(error = %strip_traceback(&e), "cancel hook failed");
         }
         lua.remove_registry_value(key).ok();
     }
@@ -2080,12 +2139,7 @@ fn interrupt_reason(state: *mut ffi::lua_State) -> Option<Cow<'static, str>> {
         Kill::Stuck => {
             let blame = Blame::of(lua, state);
             let msg = stuck_message(&blame.plugin);
-            record_error(
-                lua,
-                &blame.plugin,
-                ErrorSeam::Watchdog,
-                format!("{msg} (at {}, task {task})", blame.location),
-            );
+            tracing::warn!(plugin = %blame.plugin, at = %blame.location, task, "{msg}");
             host_flash(lua, msg.clone());
             msg.into()
         }
@@ -2118,17 +2172,6 @@ pub(crate) fn mark_loaded(lua: &Lua, plugin: &str) {
 pub(crate) fn any_plugin_loaded(lua: &Lua, mut test: impl FnMut(&str) -> bool) -> bool {
     lua.app_data_ref::<PluginEnvs>()
         .is_some_and(|envs| envs.0.keys().any(|plugin| test(plugin)))
-}
-
-/// The plugin whose env {func} closes over, which is the one that defined
-/// it. None for host-made functions.
-pub(crate) fn plugin_of(lua: &Lua, func: &Function) -> Option<Arc<str>> {
-    let env = func.environment()?.to_pointer() as usize;
-    let envs = lua.app_data_ref::<PluginEnvs>()?;
-    envs.0
-        .iter()
-        .find(|(_, ptr)| **ptr == env)
-        .map(|(name, _)| Arc::clone(name))
 }
 
 /// Lets the watchdog tell the user which plugin it stopped. It flashes
@@ -2483,20 +2526,13 @@ async fn run_abandonable<F: Future>(
 }
 
 /// [`run_detached`] for a slash-command handler or a keybind callback, seeding
-/// the hop count that `maki.api.run_command` checks before extending the chain
-/// and the session nested calls default to. Depth 0 means the user acted
-/// directly, see [`TaskCell::user_action`].
-pub(crate) async fn run_command_scoped<F: Future>(
-    lua: &Lua,
-    depth: u8,
-    session: Option<MakiId>,
-    fut: F,
-) -> F::Output {
+/// the hop count that `maki.api.run_command` checks before extending the chain.
+/// Depth 0 means the user acted directly, see [`TaskCell::user_action`].
+pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) -> F::Output {
     let scope = TaskScope::detached(lua);
     {
         let mut cell = lock_cell(scope.handle());
         cell.lineage.command_depth = depth;
-        cell.lineage.session = session;
         cell.user_action = depth == 0;
     }
     run_scoped(lua, scope, fut).await
@@ -2619,8 +2655,9 @@ async fn deliver_pending(
         let Some((job_id, event)) = next() else {
             return;
         };
-        // Recorded against the plugin by `deliver_job_event`; the pump goes on.
-        let _ = deliver_job_event(lua, job_id, &event).await;
+        if let Err(e) = deliver_job_event(lua, job_id, &event).await {
+            tracing::warn!(job_id, error = %strip_traceback(&e), "job callback failed");
+        }
         // A callback with nothing to await never yields, so a job printing
         // faster than we deliver would hold the executor here forever.
         yield_now().await;
@@ -3473,7 +3510,7 @@ fn spawn_deferred_callback(
         };
         let run = Narrowed::under(&lua, cb.ceiling.clone(), run);
         if let Err(e) = run_detached(&lua, run).await {
-            record_error(&lua, &cb.plugin, ErrorSeam::DeferFn, strip_traceback(&e));
+            tracing::warn!(plugin = %cb.plugin, error = %strip_traceback(&e), "defer_fn callback failed");
         }
         let _ = lua.remove_registry_value(cb.func);
     })
@@ -3532,11 +3569,8 @@ fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: Keybin
     let handler_plugin = Arc::clone(&plugin);
     spawn_local(async move {
         let _done = done_tx;
-        if let Err(e) =
-            run_command_scoped(&handler_lua, 0, None, func.call_async::<LuaValue>(ev)).await
-        {
-            let error = format!("{} (ticket {id}): {}", key.notation(), strip_traceback(&e));
-            record_error(&handler_lua, &handler_plugin, ErrorSeam::Keybind, error);
+        if let Err(e) = run_command_scoped(&handler_lua, 0, func.call_async::<LuaValue>(ev)).await {
+            tracing::warn!(key = %key.notation(), ticket = id, plugin = %handler_plugin, error = %strip_traceback(&e), "keybind callback failed, key spent");
         }
         spent.store(true, Ordering::Release);
         report_keybind_done(&handler_lua, id);
@@ -3700,10 +3734,9 @@ fn spawn_plugin_task(lua: &Lua, spawned: SpawnedTask, task: PendingAsyncTask) {
         {
             let error = strip_traceback(&e);
             let plugin = &spawned.plugin;
-            // The watchdog already flashed and recorded this one when it
-            // stopped the loop.
+            tracing::warn!(plugin = %plugin, error = %error, "maki.async.spawn task failed");
+            // The watchdog already flashed this one when it stopped the loop.
             if !error.contains(&stuck_message(plugin)) {
-                record_error(&lua, plugin, ErrorSeam::Async, &error);
                 host_flash(&lua, spawn_failed_message(plugin, &error));
             }
         }
@@ -3739,6 +3772,7 @@ async fn drain_barrier(
 }
 
 struct ToolKeys {
+    schema: &'static ParamSchema,
     handler: RegistryKey,
     header: Option<RegistryKey>,
     restore: Option<RegistryKey>,
@@ -3750,6 +3784,7 @@ struct ToolKeys {
 impl ToolKeys {
     fn release(self, lua: &Lua, plugin: &str) {
         let Self {
+            schema: _,
             handler,
             header,
             restore,
@@ -4033,11 +4068,11 @@ impl LuaRuntime {
             Ok(LuaValue::String(s)) => Some(s.to_string_lossy()),
             Ok(LuaValue::Nil) => None,
             Ok(_) => {
-                record_error(&self.lua, plugin, ErrorSeam::Hint, HINT_NOT_STRING_MSG);
+                tracing::warn!(plugin, "prompt hint callback returned non-string");
                 None
             }
             Err(e) => {
-                record_error(&self.lua, plugin, ErrorSeam::Hint, strip_traceback(&e));
+                tracing::warn!(plugin, error = %e, "prompt hint callback failed");
                 None
             }
         }
@@ -4385,6 +4420,7 @@ impl LuaRuntime {
                 (
                     t.meta.name,
                     ToolKeys {
+                        schema: t.meta.schema,
                         handler: t.handler_key,
                         header: t.header_key,
                         restore: t.restore_key,
@@ -4500,12 +4536,7 @@ impl LuaRuntime {
         let result: LuaValue = match run_detached(&self.lua, func.call_async(lua_input)).await {
             Ok(v) => v,
             Err(e) => {
-                record_error(
-                    &self.lua,
-                    plugin,
-                    ErrorSeam::PermissionScopes,
-                    tool_error(tool, &e),
-                );
+                tracing::warn!(plugin, tool, error = %e, "permission_scopes callback failed");
                 return None;
             }
         };
@@ -4525,7 +4556,6 @@ impl LuaRuntime {
         Some(PermissionScopes {
             scopes,
             force_prompt,
-            preview: None,
         })
     }
 
@@ -4641,8 +4671,7 @@ impl LuaRuntime {
                 Ok(Ok(LuaValue::Boolean(false))) => PlanActionOutcome::Vetoed,
                 Ok(Ok(_)) => PlanActionOutcome::Proceed,
                 Ok(Err(e)) => {
-                    let error = format!("row {row}: {}", strip_traceback(&e));
-                    record_error(&lua, &plugin, ErrorSeam::PlanRow, error);
+                    tracing::warn!(plugin = %plugin, row, error = %strip_traceback(&e), "plan form row handler failed");
                     PlanActionOutcome::Failed
                 }
                 Err(reason) => {
@@ -4705,8 +4734,7 @@ impl LuaRuntime {
                 ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
             );
             if let Err(e) = call.await {
-                let error = format!("{tool_use_id}: {}", strip_traceback(&e));
-                record_callback_error(&lua, &func, ErrorSeam::Click, error);
+                tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
         });
     }
@@ -4777,14 +4805,14 @@ async fn compute_header(
         },
         Ok(_) => HeaderResult::plain(tool.to_string()),
         Err(e) => {
-            record_error(lua, plugin, ErrorSeam::Header, tool_error(tool, &e));
+            tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
         }
     }
 }
 
 async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Option<RestoreReply> {
-    let (func, plugin_name) = {
+    let (func, plugin_name, schema) = {
         let plugins = plugins.borrow();
         let (pname, tk) = plugins.iter().find_map(|(pname, owner)| {
             owner
@@ -4793,12 +4821,17 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                 .map(|keys| (pname.clone(), keys))
         })?;
         let key = tk.restore.as_ref()?;
-        (lua.registry_value::<Function>(key).ok()?, pname)
+        (lua.registry_value::<Function>(key).ok()?, pname, tk.schema)
     };
-    let input_lua = json_to_lua(lua, &item.input).ok()?;
+    // The stored call keeps the shorthand the model sent, like an alias or a
+    // single item without its list. Validating gives Lua the same shape the
+    // live handler got. Input that never validated, like a call that errored,
+    // goes through as it is.
+    let input = validate(schema, item.input.clone()).unwrap_or(item.input);
+    let input_lua = json_to_lua(lua, &input).ok()?;
 
     let (dummy_tx, _) = unbounded_channel();
-    let cell = TaskCell::new(
+    let mut cell = TaskCell::new(
         CancelToken::none(),
         Some(Instant::now() + RESTORE_ITEM_TIMEOUT),
         Some(LiveCtx {
@@ -4806,6 +4839,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
             tool_use_id: item.tool_use_id.clone(),
         }),
     );
+    cell.lane = Lane::Background;
 
     let ctx = lua
         .create_userdata(LuaCtx::restore(RestoreCtx {
@@ -4819,57 +4853,56 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
     let inner = func.call_async::<LuaValue>((input_lua, &*item.output, item.is_error, ctx));
     let scope = TaskScope::new(lua, cell);
     lock_cell(scope.handle()).inline_spawn = Some(Vec::new());
-    let ret = scope
-        .scope_future(inner)
-        .await
-        .inspect_err(|e| {
-            record_error(
-                lua,
-                &plugin_name,
-                ErrorSeam::Restore,
-                tool_error(&item.tool, e),
-            );
-        })
-        .ok()?;
-    run_inline_tasks(lua, &scope).await;
+    let handle = Arc::clone(scope.handle());
+    let tool = Arc::clone(&item.tool);
+    let render = async {
+        let ret = scope
+            .scope_future(inner)
+            .await
+            .inspect_err(
+                |e| tracing::warn!(tool = &*item.tool, error = %e, "restore callback failed"),
+            )
+            .ok()?;
+        run_inline_tasks(lua, &scope).await;
 
-    if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
-        lock_cell(scope.handle()).root_buf = Some(buf);
-    }
-
-    if !item.clicks.is_empty()
-        && let Some(root) = resolve_root_buf(scope.handle())
-        && let Some(func) = crate::api::ui::buf::click_fn(&root)
-    {
-        for &row in &item.clicks {
-            let Ok(data) = lua.create_table() else {
-                break;
-            };
-            let _ = data.set("row", row);
-            if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
-                record_error(
-                    lua,
-                    &plugin_name,
-                    ErrorSeam::Click,
-                    tool_error(&item.tool, &e),
-                );
-                break;
-            }
-            run_inline_tasks(lua, &scope).await;
+        if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
+            lock_cell(scope.handle()).root_buf = Some(buf);
         }
-    }
 
-    drop(scope);
+        if !item.clicks.is_empty()
+            && let Some(root) = resolve_root_buf(scope.handle())
+            && let Some(func) = crate::api::ui::buf::click_fn(&root)
+        {
+            for &row in &item.clicks {
+                let Ok(data) = lua.create_table() else {
+                    break;
+                };
+                let _ = data.set("row", row);
+                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                    tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
+                    break;
+                }
+                run_inline_tasks(lua, &scope).await;
+            }
+        }
 
-    let mut reply = extract_restore_reply(&ret)?;
-    if reply.header.is_none() {
-        reply.header = Some(
-            compute_header(lua, plugins, &plugin_name, &item.tool, item.input)
-                .await
-                .into_snapshot(),
-        );
-    }
-    Some(reply)
+        drop(scope);
+
+        let mut reply = extract_restore_reply(&ret)?;
+        if reply.header.is_none() {
+            reply.header = Some(
+                compute_header(lua, plugins, &plugin_name, &item.tool, input)
+                    .await
+                    .into_snapshot(),
+            );
+        }
+        Some(reply)
+    };
+    until_abandoned(render, &handle)
+        .await
+        .inspect_err(|reason| tracing::warn!(tool = &*tool, reason, "restore item abandoned"))
+        .ok()
+        .flatten()
 }
 
 /// Runs `maki.async.run` tasks queued during restore inline, so their
@@ -4886,13 +4919,12 @@ async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
         };
         for task in tasks {
             if !task.cancel.is_cancelled() {
-                // Its own cell: the window is per task, not the restore
-                // scope's, and only `until_abandoned` reads it.
-                let mut cell = TaskCell::new(
-                    task.cancel.clone(),
-                    Some(Instant::now() + RESTORE_ASYNC_DEADLINE),
-                    None,
-                );
+                // Its own cell carries the task's cancel and lineage, but no
+                // deadline. The task runs under the restore's cell, so a
+                // highlight wait only holds that cell's deadline, and a window
+                // of its own would kill the task mid-wait. The restore item's
+                // deadline still bounds it.
+                let mut cell = TaskCell::new(task.cancel.clone(), None, None);
                 cell.lineage = task.lineage.clone();
                 let handle = cell.into_handle();
                 let run = run_work_fn(lua, &task.work_fn, &handle);
@@ -4923,22 +4955,12 @@ fn spawn_restore(
     let plugins = Rc::clone(&rt.plugins);
     let g = Rc::clone(gate);
     restores.spawn_local(async move {
-        // Acquired before the timeout race starts, so the per-item deadline
-        // measures the item's own run, not time queued behind the whole batch.
+        // Acquired before the item starts, so its deadline measures the item's
+        // own run, not time queued behind the whole batch.
         let slot = Some(g.acquire().await);
         let id = item.tool_use_id.clone();
         let theme_gen = item.theme_gen;
-        let tool = Arc::clone(&item.tool);
-        let res = covered(
-            slot,
-            timeout(RESTORE_ITEM_TIMEOUT, restore_item(&lua, &plugins, item)),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(tool = &*tool, "restore item timed out");
-            None
-        });
-        if let Some(reply) = res {
+        if let Some(reply) = covered(slot, restore_item(&lua, &plugins, item)).await {
             reply.emit(&id, theme_gen, &event_tx);
         }
     });
@@ -5063,11 +5085,6 @@ async fn dispatch_async(
     }
 }
 
-/// A tool callback's error, prefixed with the tool it belongs to.
-fn tool_error(tool: &str, err: &mlua::Error) -> String {
-    format!("{tool}: {}", strip_traceback(err))
-}
-
 pub(crate) fn strip_traceback(err: &mlua::Error) -> String {
     match err {
         mlua::Error::CallbackError { cause, .. } => {
@@ -5141,7 +5158,7 @@ fn run_describe(
     match func.call::<String>(arg) {
         Ok(s) => Some(s),
         Err(e) => {
-            record_error(lua, plugin, ErrorSeam::Describe, tool_error(tool, &e));
+            tracing::warn!(plugin, tool, error = %e, "describe callback failed");
             None
         }
     }
@@ -5593,7 +5610,6 @@ fn prompt_answer(table: &Table) -> mlua::Result<LayerVerdict> {
 async fn run_tool_start(
     lua: &Lua,
     func: Function,
-    plugin: &str,
     tool: &str,
     input: Value,
     live: LiveCtx,
@@ -5608,7 +5624,7 @@ async fn run_tool_start(
         func.call_async::<LuaValue>((input_lua, ctx_ud)).await
     };
     if let Err(e) = scope.scope_future(run).await {
-        record_error(lua, plugin, ErrorSeam::Start, tool_error(tool, &e));
+        tracing::warn!(tool, error = %e, "start callback failed");
     }
 }
 
@@ -5637,7 +5653,6 @@ async fn run_tool_call(
         let Some(tool_keys) = owner.tools.get(&*tool) else {
             return ToolCallReply::err(format!("tool not found: {tool}"));
         };
-        ctx.grants = Some(owner.permissions.clone());
         match lua.registry_value(&tool_keys.handler) {
             Ok(f) => f,
             Err(e) => return ToolCallReply::err(strip_traceback(&e)),
@@ -5788,19 +5803,6 @@ async fn run_tool_call(
     reply
 }
 
-fn record_load<T, E: std::fmt::Display>(
-    lua: &Lua,
-    name: &str,
-    kind: PluginKind,
-    path: Option<PathBuf>,
-    res: &Result<T, E>,
-) {
-    if let Some(store) = lua.app_data_ref::<PluginStatusStore>() {
-        let result = res.as_ref().map(|_| ()).map_err(ToString::to_string);
-        store.record_load(name, kind, path, result);
-    }
-}
-
 pub(crate) struct LuaThread {
     pub tx: UnboundedSender<Request>,
     pub prio_tx: UnboundedSender<Request>,
@@ -5822,7 +5824,6 @@ pub(crate) struct LuaThread {
     /// What [`load_user_source`] found on the Lua thread, for the host to
     /// report.
     pub key_lint: KeyLint,
-    pub plugin_status: PluginStatusStore,
 }
 
 /// Lua lives on its own OS thread (no Send needed). A [`LocalSet`] driven
@@ -5854,8 +5855,6 @@ pub fn spawn(
     let (input_rule_store, input_rules_reader) = InputRuleStore::new();
     let key_lint = KeyLint::default();
     let key_lint_thread = key_lint.clone();
-    let plugin_status = PluginStatusStore::default();
-    let plugin_status_thread = plugin_status.clone();
     let background = BackgroundTasks::default();
     let background_thread = background.clone();
     // The file index outlives any one plugin host, so the walks a host
@@ -5884,7 +5883,6 @@ pub fn spawn(
             ) {
                 Ok(r) => {
                     r.lua.set_app_data(key_lint_thread);
-                    r.lua.set_app_data(plugin_status_thread);
                     r.lua.set_app_data(background_thread);
                     r.lua.set_app_data(input_rule_store);
                     r.lua.set_app_data(ui_waker_thread);
@@ -5909,6 +5907,7 @@ pub fn spawn(
                 Rc::clone(&rt.plugins),
                 move_requests,
             ));
+            local.spawn_local(owed_paints(&rt.lua).serve());
             {
                 let lua = rt.lua.clone();
                 local.spawn_local(async move {
@@ -6018,12 +6017,6 @@ pub fn spawn(
                             reply,
                         } => {
                             drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
-                            let kind = match context.authority {
-                                DeclAuthority::Bundled => PluginKind::Bundled,
-                                DeclAuthority::ThirdParty => PluginKind::Package,
-                                DeclAuthority::Config => PluginKind::Init,
-                            };
-                            let path = context.plugin_dir.clone();
                             let res = rt
                                 .load_source(
                                     Arc::clone(&name),
@@ -6032,7 +6025,6 @@ pub fn spawn(
                                     None,
                                 )
                                 .await;
-                            record_load(&rt.lua, &name, kind, path, &res);
                             let _ = reply.send(res);
                         }
                         Request::CallProviderHook {
@@ -6111,8 +6103,9 @@ pub fn spawn(
                             });
                         }
                         Request::TakePackOps { reply } => {
-                            let ops =
-                                with_packs(&rt.lua, |packs| std::mem::take(&mut packs.pending));
+                            let ops = with_packs(&rt.lua, |packs| {
+                                std::mem::take(&mut packs.pending)
+                            });
                             let _ = reply.send(ops);
                         }
                         Request::SealPackOps { reply } => {
@@ -6128,9 +6121,6 @@ pub fn spawn(
                             // The explicit unload: the one place a package's
                             // grant is released.
                             maki_providers::plugin::release_granted(&plugin);
-                            if let Some(store) = rt.lua.app_data_ref::<PluginStatusStore>() {
-                                store.record_unload(&plugin);
-                            }
                             let _ = reply.send(());
                         }
                         Request::RunPlanAction {
@@ -6181,7 +6171,6 @@ pub fn spawn(
                             command,
                             args,
                             depth,
-                            session,
                         } => {
                             let handler_fn =
                                 rt.lua.app_data_ref::<CommandHandlerMap>().and_then(|m| {
@@ -6191,8 +6180,6 @@ pub fn spawn(
                             if let Some(func) = handler_fn {
                                 let lua = rt.lua.clone();
                                 spawn_local(async move {
-                                    let target =
-                                        session.as_deref().and_then(|s| s.parse::<MakiId>().ok());
                                     let run = async {
                                         let opts = lua.create_table()?;
                                         opts.set(
@@ -6200,14 +6187,10 @@ pub fn spawn(
                                             lua.create_sequence_from(args.split_whitespace())?,
                                         )?;
                                         opts.set("args", args)?;
-                                        opts.set("session", session)?;
                                         func.call_async::<()>(opts).await
                                     };
-                                    if let Err(e) =
-                                        run_command_scoped(&lua, depth, target, run).await
-                                    {
-                                        let error = format!("{command}: {}", strip_traceback(&e));
-                                        record_error(&lua, &plugin, ErrorSeam::Command, error);
+                                    if let Err(e) = run_command_scoped(&lua, depth, run).await {
+                                        tracing::warn!(plugin = %plugin, command = %command, error = %e, "command handler failed");
                                     }
                                 });
                             }
@@ -6259,10 +6242,7 @@ pub fn spawn(
                             reply,
                         } => {
                             drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
-                            let label = scope.label().to_owned();
-                            let path = plugin_dir.clone();
                             let res = rt.run_init_lua(&source, scope, plugin_dir).await;
-                            record_load(&rt.lua, &label, PluginKind::Init, path, &res);
                             let _ = reply.send(res);
                         }
                         Request::CollectPromptSlots { session, reply } => {
@@ -6288,10 +6268,7 @@ pub fn spawn(
                             reply,
                         } => {
                             drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
-                            let name = declared.spec.name.clone();
-                            let path = context.plugin_dir.clone();
                             let result = rt.run_pack_loader(declared, context).await;
-                            record_load(&rt.lua, &name, PluginKind::Package, path, &result);
                             let _ = reply.send(result);
                         }
                         Request::RestoreToolAsync { item, event_tx } => {
@@ -6325,13 +6302,8 @@ pub fn spawn(
                             dctx,
                             reply,
                         } => {
-                            let _ = reply.send(run_describe(
-                                &rt.lua,
-                                &rt.plugins,
-                                &plugin,
-                                &tool,
-                                &dctx,
-                            ));
+                            let _ = reply
+                                .send(run_describe(&rt.lua, &rt.plugins, &plugin, &tool, &dctx));
                         }
                         Request::StartTool {
                             plugin,
@@ -6363,11 +6335,8 @@ pub fn spawn(
                                     true => None,
                                     false => Some(g.acquire().await),
                                 };
-                                covered(
-                                    slot,
-                                    run_tool_start(&lua, func, &plugin, &tool, input, live, ctx),
-                                )
-                                .await;
+                                covered(slot, run_tool_start(&lua, func, &tool, input, live, ctx))
+                                    .await;
                                 let _ = reply.send(());
                             });
                         }
@@ -6413,7 +6382,6 @@ pub fn spawn(
         ui_action_rx: Some(ui_action_rx),
         ui_waker,
         key_lint,
-        plugin_status,
     })
 }
 
@@ -6447,8 +6415,12 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::test_support::{MOVED_CALL_ID, call_scope, moved_home};
     use super::*;
+    use crate::api::card::OwedPaints;
+    use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
@@ -6576,6 +6548,8 @@ mod tests {
         TaskScope,
         PendingLoad,
         Waiting,
+        HighlightWait,
+        Painter,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6600,6 +6574,8 @@ mod tests {
     #[test_case(LuaOwned::TaskScope ; "task_scope")]
     #[test_case(LuaOwned::PendingLoad ; "pending_load")]
     #[test_case(LuaOwned::Waiting ; "waiting")]
+    #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
+    #[test_case(LuaOwned::Painter ; "painter")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6680,7 +6656,61 @@ mod tests {
                     "the wait must be taken back"
                 );
             }
+            LuaOwned::Painter => {
+                let buf = Arc::new(SharedBuf::new());
+                let changes = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&changes);
+                buf.set_on_change(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                });
+                let owed = OwedPaints::default();
+
+                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+
+                assert_eq!(
+                    changes.load(Ordering::SeqCst),
+                    0,
+                    "a real watcher would call into the VM the sweep holds"
+                );
+                owed.paint();
+                assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::HighlightWait => {
+                let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
+                cell.lane = Lane::Background;
+                let handle = cell.into_handle();
+                let wait = HighlightWait::start(&handle).expect("a background task waits");
+                assert_eq!(
+                    lock_cell(&handle).live_deadline(),
+                    None,
+                    "the wait holds it"
+                );
+
+                drop_in_collector(&lua, wait);
+
+                assert!(
+                    lock_cell(&handle).live_deadline().is_some(),
+                    "the deadline must run again"
+                );
+            }
         }
+    }
+
+    /// A restore queued behind a big batch can wait on the highlight thread
+    /// long past its deadline. That wait must not count, or it loses its view.
+    #[tokio::test(start_paused = true)]
+    async fn a_highlight_wait_holds_off_the_deadline() {
+        const ANSWER: u32 = 7;
+        let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
+        cell.lane = Lane::Background;
+        let handle = cell.into_handle();
+        let highlighting = async {
+            let wait = HighlightWait::start(&handle);
+            sleep(Duration::from_secs(3600)).await;
+            drop(wait);
+            ANSWER
+        };
+        assert_eq!(until_abandoned(highlighting, &handle).await, Ok(ANSWER));
     }
 
     #[test]
@@ -7760,30 +7790,6 @@ mod tests {
 
     const STUCK_PLUGIN: &str = "spinner";
 
-    /// A callback registered without an owner (`buf:on("change")`, a job
-    /// callback) is still charged to the plugin whose env defined it.
-    #[test]
-    fn callback_errors_are_charged_to_the_env_owner() {
-        let lua = Lua::new();
-        let mut envs = PluginEnvs::default();
-        envs.0
-            .insert(Arc::from(STUCK_PLUGIN), lua.globals().to_pointer() as usize);
-        lua.set_app_data(envs);
-        lua.set_app_data(PluginStatusStore::default());
-        let plugin_fn: Function = lua.load("return function() end").eval().unwrap();
-        let host_fn = lua.create_function(|_, ()| Ok(())).unwrap();
-
-        record_callback_error(&lua, &plugin_fn, ErrorSeam::BufChange, "boom");
-        record_callback_error(&lua, &host_fn, ErrorSeam::BufChange, "ignored");
-
-        let statuses = lua.app_data_ref::<PluginStatusStore>().unwrap().snapshot();
-        let errors = &statuses[STUCK_PLUGIN].errors;
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].seam, <&str>::from(ErrorSeam::BufChange));
-        assert_eq!(errors[0].msg, "boom");
-        assert_eq!(statuses.len(), 1);
-    }
-
     /// An autocmd or keymap has no deadline, and a tool handler's is far off.
     /// Neither may save a slice that holds the thread.
     #[test_case(None ; "detached")]
@@ -8066,6 +8072,7 @@ mod tests {
             lua.create_registry_value(func).unwrap()
         };
         let keys = ToolKeys {
+            schema: &ParamSchema::Any { description: "" },
             handler: key(),
             header: Some(key()),
             restore: Some(key()),

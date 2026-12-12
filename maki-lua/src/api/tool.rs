@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use maki_agent::agent::tool_dispatch::routed_view;
 use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
@@ -16,7 +18,8 @@ use maki_agent::tools::{
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CallScope, ImageSource, SharedBuf, TextOutput, ToolOutput,
+    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
+    ToolOutput,
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -35,11 +38,10 @@ use crate::api::slot::permission_list;
 use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::{
     CommandEntry, CommandHandlerMap, LuaCommandWriter, UiAction, publish_command_snapshot,
-    ui_json_roundtrip, ui_roundtrip,
+    ui_roundtrip,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json};
 use crate::api::util::ctx::{LuaCtx, RestoreCtx};
-use crate::api::util::image::image_from_table;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::{
     MANIFEST_FILE, Permission, PluginPermissions, PluginReach, require,
@@ -788,13 +790,10 @@ fn register_prompt(
 /// "full" when code such as `code_execution` made the call. Apply output limits
 /// only in compact mode.
 ///
-/// `ctx:messages(opts?)` returns the transcript of the agent that made the
-/// call, as `maki.session.messages` does: the main chat's for the main agent,
-/// the subagent's own inside a subagent, where `maki.session.messages` would
-/// read the main chat. It ends with the assistant message holding this call,
-/// whose result is not in yet. `opts.last` keeps only the newest `last`
-/// messages. It needs `session_read`, and answers `nil, err` outside a handler
-/// or in a run that keeps no transcript.
+/// `ctx:context_usage()` returns `{ size, window }`: the tokens the calling agent's
+/// context holds and that agent's own window, snapshotted when its run built
+/// the call's context. A subagent sees its own numbers, never the parent
+/// session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
 ///
 /// @param spec table Tool specification:
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
@@ -1050,15 +1049,8 @@ fn allow_is_delegated(
 ///                          handle an empty `opts.args` yourself.
 ///   handler     (function) Required. Called when the user runs the command,
 ///                          with one opts table: `opts.args` is the raw
-///                          argument string (whitespace kept, may be empty),
-///                          `opts.fargs` is the same split into words, and
-///                          `opts.session` is the id of the session it runs
-///                          in.
-///   interactive (boolean)  Optional, default false. Set it when the handler
-///                          only opens a picker or modal. `maki.api.list_commands`
-///                          reports it, so a front end that cannot show one
-///                          (a remote client, a headless session) can leave
-///                          the command out instead of running it to no effect.
+///                          argument string (whitespace kept, may be empty)
+///                          and `opts.fargs` is the same split into words.
 /// @return
 /// @example
 /// maki.api.register_command({
@@ -1099,17 +1091,7 @@ fn register_command(
 /// only run when you type them. [Commands](/docs/commands/#plugin-access)
 /// lists what each one needs.
 ///
-/// Pass `opts.session` to run it in a background tab instead of the focused
-/// one; a Lua handler sees that id as its own `opts.session`. Called without
-/// one from a command handler or a tool call, or from `maki.async.run` work
-/// they started, it stays in their session, so an alias sent to a background
-/// tab does not reset the one in view.
-///
 /// @param cmdline string Command line, e.g. `"/new"` or `"/cd ~/src"`.
-/// @param opts table? Options:
-///   session (string) id of a live session. Defaults to the session the
-///                    calling command handler or tool call runs in, else the
-///                    focused one.
 /// @return (boolean|nil, string|nil) `true` once dispatched, or nil and an error message for an unknown or denied command.
 /// @example
 /// -- /resume as an alias for the built-in session picker:
@@ -1129,62 +1111,19 @@ async fn run_command(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] caller: PluginReach,
     cmdline: String,
-    opts: Option<Table>,
 ) -> LuaResult<Pair<bool>> {
-    let lineage = Lineage::current(&lua);
-    let session = match opts {
-        Some(opts) => opts.opt("session")?,
-        None => None,
-    }
-    .or_else(|| lineage.session.map(|id| id.to_string()));
-    let depth = lineage.command_depth.saturating_add(1);
+    let depth = Lineage::current(&lua).command_depth.saturating_add(1);
     let reply = try_pair!(
         ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {
             cmdline,
             depth,
             caller: caller.now(&lua),
-            session,
             reply_tx,
         })
         .await
     );
     try_pair!(reply);
     Ok((Some(true), None))
-}
-
-/// Lists every slash command `maki.api.run_command` accepts from this
-/// plugin: built-ins, custom `/project:` and `/user:` commands, MCP
-/// prompts, and plugin commands, in the order the palette shows them.
-/// Commands outside the calling plugin's grants, and the few that only run
-/// when the user types them, are left out, so every entry here runs.
-///
-/// Each entry is `{ name, description, source, plugin?, max_args,
-/// argument_hint?, interactive }`. `source` is `"builtin"`, `"custom"`,
-/// `"mcp"` or `"lua"`, and `plugin` names the plugin that registered a
-/// `"lua"` one. `max_args` is -1 for a command that takes any number of
-/// arguments. `interactive` marks commands that only open a picker or
-/// modal, such as `/model`, which do nothing useful when nobody is looking
-/// at the terminal; plugins declare it in `maki.api.register_command`.
-///
-/// @return (table[]|nil, string|nil) The command entries, or nil and an error when no UI is attached.
-/// @example
-/// local cmds = maki.api.list_commands()
-/// for _, c in ipairs(cmds or {}) do
-///   if not c.interactive then
-///     print(c.name, c.source, c.description)
-///   end
-/// end
-#[lua_fn]
-async fn list_commands(
-    lua: Lua,
-    #[ctx] tx: Option<UnboundedSender<UiAction>>,
-    #[ctx] caller: PluginReach,
-) -> LuaResult<Pair<LuaValue>> {
-    ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::ListCommands {
-        caller,
-        reply_tx,
-    })
-    .await
 }
 
 /// Add a piece of text to an aggregate prompt slot. Multiple plugins can each
@@ -1289,31 +1228,6 @@ fn set_prompt(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> 
     register_prompt(lua, plugin, prompts, target, content)
 }
 
-/// List every plugin maki knows about, loaded or not, with what each one
-/// registered and the errors it raised recently.
-///
-/// Covers bundled plugins (including disabled ones), installed packages
-/// (including disabled and never-activated `opt/` ones, and ones discovery
-/// refused), and `init.lua` files. `errors` keeps the 20 newest runtime
-/// errors, oldest first; `seam` names where the error surfaced: one of
-/// `"autocmd"`, `"command"`, `"keybind"`, `"defer_fn"`, `"async"`,
-/// `"job"`, `"cancel_hook"`, `"hint"`, `"header"`, `"describe"`,
-/// `"permission_scopes"`, `"start"`, `"restore"`, `"click"`,
-/// `"buf_change"`, `"plan_row"`, `"notify"`, `"watchdog"`, or the name
-/// of the slot a layer failed on.
-///
-/// @return (table[]) Entries sorted by name: { name, source = "bundled"|"package"|"init", path?, enabled, loaded, load_error?, errors = { { t, seam, msg } }, commands = string[], tools = string[], autocmds = integer }.
-/// @example
-/// for _, p in ipairs(maki.api.list_plugins()) do
-///   if p.load_error or #p.errors > 0 then
-///     print(p.name, p.load_error or p.errors[#p.errors].msg)
-///   end
-/// end
-#[lua_fn]
-fn list_plugins(lua: &Lua) -> LuaResult<mlua::Value> {
-    lua.to_value(&crate::plugin_status::plugin_listing(lua))
-}
-
 /// Return a list of all registered tools. Useful for building UI that shows
 /// available tools or for checking which tools are enabled.
 ///
@@ -1415,8 +1329,8 @@ lua_table! {
     extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingTools, pending_rules: PendingRules, reach: PluginReach, plugin: Arc<str>, opts: PluginOpts), DOCS [
         register_tool(pending, reach), register_permission_rule(pending_rules, reach), register_command(plugin, reach),
         register_prompt_hint(plugin), register_options(plugin, opts), set_prompt(plugin),
-        get_tools, get_tool, list_plugins,
-        manual run_command, manual list_commands,
+        get_tools, get_tool,
+        manual run_command,
     ]
 }
 
@@ -1430,8 +1344,7 @@ pub(crate) fn create_api_table(
     ui_action_tx: Option<UnboundedSender<UiAction>>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
-    run_command__register(&t, lua, ui_action_tx.clone(), reach.clone())?;
-    list_commands__register(&t, lua, ui_action_tx, reach.clone())?;
+    run_command__register(&t, lua, ui_action_tx, reach.clone())?;
     add_tool_fns(&t, lua, pending, pending_rules, reach, plugin, opts)?;
     Ok(t)
 }
@@ -1945,7 +1858,6 @@ fn register_command_from_lua(
     }
     let description: String = spec.get("description").unwrap_or_default();
     let max_args = parse_nargs(spec)?;
-    let interactive = spec.opt_bool("interactive").unwrap_or(false);
     let handler: Function = spec
         .get("handler")
         .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
@@ -1965,7 +1877,6 @@ fn register_command_from_lua(
                 description,
                 reach,
                 max_args,
-                interactive,
             },
         );
     }
@@ -2184,7 +2095,28 @@ fn extract_image(t: &mlua::Table) -> Result<Option<ImageSource>, String> {
             ));
         }
     };
-    image_from_table(&entry, "tool image").map(Some)
+    let media_type = entry
+        .get::<String>("media_type")
+        .map_err(|_| "tool image is missing 'media_type'".to_owned())?;
+    let media_type = ImageMediaType::from_mime(&media_type).ok_or_else(|| {
+        let supported: Vec<&str> = ImageMediaType::ALL.iter().map(|m| m.mime()).collect();
+        format!(
+            "unsupported tool image media_type '{media_type}' ({})",
+            supported.join(", ")
+        )
+    })?;
+    let data = entry
+        .get::<String>("data")
+        .map_err(|_| "tool image is missing base64 'data'".to_owned())?;
+    // Bad base64 would land in history and fail every later request;
+    // validate once at the boundary.
+    if data.is_empty() {
+        return Err("tool image 'data' is empty".to_owned());
+    }
+    BASE64
+        .decode(data.as_bytes())
+        .map_err(|e| format!("tool image 'data' is not valid base64: {e}"))?;
+    Ok(Some(ImageSource::new(media_type, Arc::from(data))))
 }
 
 pub(crate) fn coerce_tool_result(result: &LuaValue) -> ToolCallResult {
@@ -2233,24 +2165,6 @@ mod tests {
         let schema = serde_json::json!({ "properties": { "command": {}, "background": {} } });
 
         assert_eq!(background_params(&schema, offered), expected);
-    }
-    use crate::plugin_status::ErrorSeam;
-    use maki_agent::ImageMediaType;
-    use strum::VariantNames;
-
-    /// The seam names are public API, and the doc list is the only place a
-    /// plugin author learns them.
-    #[test]
-    fn list_plugins_doc_names_every_seam() {
-        let missing: Vec<&str> = ErrorSeam::VARIANTS
-            .iter()
-            .copied()
-            .filter(|seam| !list_plugins__doc.desc.contains(&format!("`\"{seam}\"`")))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "seams missing from the doc: {missing:?}",
-        );
     }
 
     const LEGACY_TEXT: &[u8] = b"caf\xe9";
@@ -2599,7 +2513,6 @@ mod tests {
                 let _ = reply.send(Some(PermissionScopes {
                     scopes: vec!["cargo".into(), "test".into()],
                     force_prompt: false,
-                    preview: None,
                 }));
             }
         });

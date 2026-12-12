@@ -44,7 +44,7 @@ use self::config::{
     ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
 use self::error::McpError;
-use self::transport::{McpTransport, PromptMessage, PromptRole};
+use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
@@ -59,7 +59,6 @@ pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
 /// Overridden by `defer_tools` in mcp.toml.
 const DEFAULT_DEFER_TOOLS: usize = 10;
 const EMPTY_CATALOG: &str = "(none yet)";
-const MAX_CATALOG_NAMES_PER_SERVER: usize = 15;
 /// Loads per search are capped so one broad query can't flood the context.
 const MAX_SEARCH_LOADS: usize = 5;
 const NAME_HIT_SCORE: usize = 2;
@@ -735,7 +734,11 @@ impl McpHandle {
         })
     }
 
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
+    pub async fn call_tool(
+        &self,
+        qualified_name: &str,
+        args: &Value,
+    ) -> Result<ToolReply, McpError> {
         let (raw_name, transport) = {
             let idx = self.index.load();
             let Some(t) = idx.tools.get(qualified_name) else {
@@ -1304,7 +1307,7 @@ pub mod test_support {
 
     use super::config::McpServerStatus;
     use super::error::McpError;
-    use super::transport::{BoxFuture, McpTransport, PromptMessage};
+    use super::transport::{BoxFuture, McpTransport, PromptMessage, ToolReply};
     use super::{
         McpHandle, McpManagerInner, McpSession, McpSnapshot, McpToolDef, SEPARATOR, ServerEntry,
         ToolIndex, publish,
@@ -1362,7 +1365,7 @@ pub mod test_support {
             &'a self,
             name: &'a str,
             _args: &'a Value,
-        ) -> BoxFuture<'a, Result<String, McpError>> {
+        ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move { Err(McpError::UnknownTool { name: name.into() }) })
         }
         fn get_prompt<'a>(
@@ -1419,30 +1422,25 @@ fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
     // Grouping by server drops the repeated `server__` prefix, a few
     // tokens per tool. Descriptors arrive grouped because entries are
     // sorted and published per server.
-    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut catalog = String::new();
+    let mut current_server = "";
     for d in deferred {
         let (server, raw) = d
             .qualified_name
             .split_once(SEPARATOR)
             .unwrap_or((UNKNOWN_MCP, &d.qualified_name));
-        match groups.last_mut() {
-            Some((current, names)) if *current == server => names.push(raw),
-            _ => groups.push((server, vec![raw])),
-        }
-    }
-    // A big server's names cost more on every request than the occasional
-    // keyword search costs to find them, so only small servers list theirs.
-    let mut catalog = groups
-        .iter()
-        .map(|(server, names)| {
-            if names.len() > MAX_CATALOG_NAMES_PER_SERVER {
-                format!("{server}: {} tools, search by keyword", names.len())
-            } else {
-                format!("{server}: {}", names.join(", "))
+        if server == current_server {
+            catalog.push_str(", ");
+        } else {
+            if !catalog.is_empty() {
+                catalog.push('\n');
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+            catalog.push_str(server);
+            catalog.push_str(": ");
+            current_server = server;
+        }
+        catalog.push_str(raw);
+    }
     if catalog.is_empty() {
         catalog.push_str(EMPTY_CATALOG);
     }
@@ -1483,8 +1481,7 @@ pub fn kill_process_groups(_pids: &[u32]) {}
 mod tests {
     use super::*;
     use config::{
-        DEFAULT_STARTUP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig,
-        RawStdioFields, RawTransport,
+        DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig, RawStdioFields, RawTransport,
     };
     use maki_providers::Role;
     use std::fs;
@@ -1505,7 +1502,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
-            startup_timeout: DEFAULT_STARTUP_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
@@ -1561,11 +1558,11 @@ mod tests {
             &'a self,
             _name: &'a str,
             _args: &'a Value,
-        ) -> transport::BoxFuture<'a, Result<String, McpError>> {
+        ) -> transport::BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move {
                 self.call_entered.notify_one();
                 let _g = self.call_gate.lock().await;
-                Ok("ok".into())
+                Ok(ToolReply::default())
             })
         }
         fn get_prompt<'a>(
@@ -1799,28 +1796,6 @@ mod tests {
         assert!(catalog.contains("srv: tool"), "catalog groups by server");
         assert!(handle.resolve(TOOL_NAME).is_some());
         assert_eq!(handle.wire_names(), vec![WIRE_TOOL_NAME]);
-    }
-
-    #[test]
-    fn catalog_counts_a_big_servers_tools_instead_of_naming_them() {
-        let big = (0..=MAX_CATALOG_NAMES_PER_SERVER)
-            .map(|i| tool_def("big", &format!("tool-{i}"), "", json!({})))
-            .collect();
-        let small = vec![tool_def("small", "alpha", "", json!({}))];
-        let (_inner, handle) = setup(vec![
-            entry_with_tools("big", big),
-            entry_with_tools("small", small),
-        ]);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools, ToolDeferral::Client);
-        let catalog = tools[0]["description"].as_str().unwrap();
-        let count = MAX_CATALOG_NAMES_PER_SERVER + 1;
-        assert!(
-            catalog.contains(&format!("big: {count} tools, search by keyword")),
-            "{catalog}"
-        );
-        assert!(!catalog.contains("tool-0"), "{catalog}");
-        assert!(catalog.contains("small: alpha"), "{catalog}");
     }
 
     #[test_case(

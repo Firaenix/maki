@@ -12,7 +12,6 @@ use crate::api::session::message_table;
 use crate::api::util::convert::TableExt;
 use crate::api::util::dispatch::{DepthGuard, Reentry};
 use crate::plugin_permissions::{Permission, grant_hint};
-use crate::plugin_status::{ErrorSeam, record_error};
 use crate::runtime::{quoted_list, run_detached, strip_traceback, warn_plugin_once};
 
 static NEXT_AUTOCMD_ID: AtomicU64 = AtomicU64::new(1);
@@ -165,8 +164,12 @@ pub(crate) async fn dispatch(
             }
         };
         if let Err(e) = run_detached(&lua, callback.call_async::<()>(ev)).await {
-            let error = format!("{event}: {}", strip_traceback(&e));
-            record_error(&lua, &plugin, ErrorSeam::Autocmd, error);
+            tracing::warn!(
+                event,
+                plugin = &*plugin,
+                error = %strip_traceback(&e),
+                "plugin callback failed"
+            );
         }
     }
 }
@@ -262,9 +265,8 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
 /// `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
 /// `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-/// `"ModeChanged"`, `"PermissionRequested"`, `"PermissionResolved"`, `"FileIndexReady"`,
-/// `"JobStart"` and `"JobExit"`. Plugins can also fire their own events with
-/// `exec_autocmds`.
+/// `"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
+/// events with `exec_autocmds`.
 ///
 /// Every host event carries `data.session_id` except `"FileIndexReady"`,
 /// which is about a directory rather than a session, and `"ModeChanged"`,
@@ -302,9 +304,10 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// - `"CompactionDone"`: `data.context_size_before`,
 ///   `data.context_size_after`, `data.context_window`, and `data.summary`,
 ///   the text that replaced the history.
-/// - `"PlanReady"`: `data.path`, the absolute path of the plan file the
-///   agent just wrote. Fires once per draft. Plan state is per session, so
-///   pass `data.session_id` to `maki.plan.read`.
+/// - `"PlanReady"`: `data.path`, the absolute path of the plan file shown
+///   for review. Fires each time a changed plan is shown, see
+///   `maki.plan.read`. Plan state is per session, so pass `data.session_id`
+///   to `maki.plan.read`.
 /// - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
 ///   first focus at startup.
 /// - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
@@ -360,15 +363,6 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///   and when the chat input gains or loses the keyboard, as when a picker
 ///   opens. Use it to draw a mode indicator. Like `"InputChanged"`, it fires
 ///   only with a UI.
-/// - `"PermissionRequested"`: `data.request_id`, the handle
-///   `maki.session.answer_permission` takes, unique across the process, plus
-///   `data.tool`, `data.scopes`, `data.tool_id` (empty for a call nested in
-///   batch or code_execution), `data.subagent_id` and `data.reason` (why a
-///   plugin escalated the call, if one did). Fires when the prompt opens,
-///   so the prompt is already on screen while a plugin decides.
-/// - `"PermissionResolved"`: `data.request_id` and `data.by`: `"user"`,
-///   `"plugin:<name>"`, or `"cancelled"` when the run that asked is gone.
-///   `data.decision` (`"allow"` or `"deny"`) comes with every answer.
 /// - `"FileIndexReady"`: `data.root`, the absolute directory that was
 ///   walked, `data.files`, how many paths the walk left, and `data.crashed`
 ///   and `data.truncated`, the two ways that list is not the whole tree.
@@ -392,9 +386,8 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// events. `"TurnEnd"` fires once per turn of the main session. A manual
 /// `/compact` fires no `"TurnEnd"`.
 ///
-/// Drivers are not all caught up. `"TurnStart"`, `"PlanReady"`,
-/// `"PermissionRequested"` and `"PermissionResolved"` come from `maki-ui`
-/// only. `maki-acp` runs the agent on its own loop and does not
+/// Drivers are not all caught up. `"TurnStart"` and `"PlanReady"` come from
+/// `maki-ui` only. `maki-acp` runs the agent on its own loop and does not
 /// call the dispatcher yet, so plugins loaded under ACP receive no turn
 /// events. Everything else fires under `maki -p` and sdk mode as well.
 ///

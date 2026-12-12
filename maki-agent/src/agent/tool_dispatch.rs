@@ -15,6 +15,7 @@ use tracing::{debug, error, warn};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
+use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
@@ -28,8 +29,8 @@ use crate::tools::{
     ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
 };
 use crate::{
-    AgentError, AgentEvent, AgentSeed, CallRecord, PermissionPreview, TextOutput, ToolDoneEvent,
-    ToolOutput, ToolStartEvent,
+    AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
+    ToolStartEvent,
 };
 use maki_config::ToolKey;
 use maki_storage::id::SessionRef;
@@ -497,10 +498,11 @@ impl<'a> Hook<'a> {
             receipt,
             ..self.call(HookStage::Output, &done.id, Some(input))
         };
-        let (rewritten, is_error) = match self
+        let verdict = self
             .fire(HookStage::Output, call, value, Verdict::Unchanged)
-            .await
-        {
+            .await;
+        let denied = matches!(verdict, Verdict::Denied(_));
+        let (rewritten, is_error) = match verdict {
             Verdict::Unchanged | Verdict::Ask { .. } => return,
             // Nothing left to stop, so the reason becomes what the model reads.
             Verdict::Denied(reason) => (reason, true),
@@ -524,6 +526,9 @@ impl<'a> Hook<'a> {
         };
         *text = rewritten;
         done.is_error = is_error;
+        if denied {
+            Arc::make_mut(&mut done.output).drop_images();
+        }
         debug!(tool = %self.tool, "output hook rewrote the output");
     }
 
@@ -1188,8 +1193,7 @@ async fn enforce_permission(
         ));
     }
     match (inv.permission_scopes().await, ask) {
-        (Some(mut scopes), ask) => {
-            scopes.preview = PermissionPreview::from_tool_input(name, input);
+        (Some(scopes), ask) => {
             gate(ctx, &ToolKey::native(name), &scopes, id, input, ask, hook).await
         }
         (None, Some(_)) => gate_on_input(ctx, &ToolKey::native(name), id, input, ask, hook).await,
@@ -1329,14 +1333,21 @@ async fn execute_mcp_tool(
 
     // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
-    let (text, is_error) = match mcp.call_tool(&tool, input).await {
-        Ok(text) => (text, false),
-        Err(e) => (e.to_string(), true),
+    let (reply, is_error) = match mcp.call_tool(&tool, input).await {
+        Ok(reply) => (reply, false),
+        Err(e) => (
+            ToolReply {
+                text: e.to_string(),
+                images: Vec::new(),
+            },
+            true,
+        ),
     };
     done(
         TextOutput {
             loaded_tools,
-            ..text.into()
+            images: reply.images,
+            ..reply.text.into()
         },
         is_error,
     )
@@ -1531,7 +1542,9 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
-    use maki_providers::{ContentBlock, Message, Role, StreamResponse};
+    use maki_providers::{
+        ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
+    };
     use maki_storage::id::MakiId;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
@@ -1593,6 +1606,8 @@ mod tests {
     const HOOK_DIFF_COMMAND: &str = "apply";
     const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
     const HOOK_DIFF_SUMMARY: &str = "1 file changed";
+    const HOOK_SHOT_COMMAND: &str = "screenshot";
+    const HOOK_SHOT_PIXELS: &str = "aGVsbG8=";
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
     const TEST_PLUGIN_SOURCE: &str = "lua:test";
     const START_PROBE_NAME: &str = "start_probe";
@@ -1794,13 +1809,22 @@ mod tests {
                 summary: HOOK_DIFF_SUMMARY.to_owned(),
             };
         }
+        if command == HOOK_SHOT_COMMAND {
+            return ToolOutput::Plain(TextOutput {
+                images: vec![ImageSource::new(
+                    ImageMediaType::Png,
+                    HOOK_SHOT_PIXELS.into(),
+                )],
+                ..ran(command).into()
+            });
+        }
         ToolOutput::Plain(ran(command).into())
     }
 
     /// Shared by the mock and the assertion, so the test cannot pass against
     /// some other error.
     fn missing_command() -> ParseError {
-        ParseError::missing(&JsonPath::default(), HOOK_FIELD_TYPE)
+        ParseError::missing(&JsonPath::default(), HOOK_FIELD_TYPE, &[])
     }
 
     impl Tool for HookMock {
@@ -2286,6 +2310,20 @@ mod tests {
         assert_eq!(done.output.as_text(), expected);
     }
 
+    #[test_case(replace_the_output, 1 ; "a_replacement_keeps_them")]
+    #[test_case(deny_the_output,    0 ; "a_denial_drops_them")]
+    #[tokio::test]
+    async fn the_output_stage_runs_on_text_beside_images(
+        answer: fn(HookStage, &Value) -> Verdict,
+        images: usize,
+    ) {
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_SHOT_COMMAND)).await;
+
+        assert!(hook.at(HookStage::Output).is_some());
+        assert_eq!(done.output.images().len(), images);
+    }
+
     /// An output the UI renders from fields carries no prose to lend, and
     /// editing it would desync the fields from the text.
     #[tokio::test]
@@ -2736,45 +2774,6 @@ mod tests {
         );
         let text = done.output.as_text();
         assert!(text.starts_with(&expected_start), "got: {text}");
-    }
-
-    fn previews(events: &mut UnboundedReceiver<Envelope>) -> Vec<Option<PermissionPreview>> {
-        iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|envelope| match envelope.event {
-                AgentEvent::PermissionRequest { preview, .. } => Some(preview),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The prompt is where the user reads what a write would do, so the ask
-    /// carries the content and not only the path it goes to.
-    #[test_case(crate::tools::WRITE_TOOL_NAME, true  ; "write_is_previewed")]
-    #[test_case(HOOK_TOOL_NAME,         false ; "other_tools_are_not")]
-    #[tokio::test]
-    async fn a_prompted_write_carries_its_preview(tool: &str, previewed: bool) {
-        const PATH: &str = "/elsewhere/a.rs";
-        let (ctx, mut events) = answered(build_ctx(), PermissionAnswer::AllowOnce);
-        let input = json!({"path": PATH, "content": "fn a() {}\n"});
-        enforce_permission(
-            &HookMockInvocation(PATH.into()),
-            tool,
-            &input,
-            &ctx,
-            TEST_ID,
-            Some(HOOK_ASK_REASON),
-            None,
-        )
-        .await
-        .unwrap();
-
-        let expected = previewed.then(|| PermissionPreview::Write {
-            path: PATH.into(),
-            content: "fn a() {}\n".into(),
-            append: false,
-            truncated: false,
-        });
-        assert_eq!(previews(&mut events), vec![expected]);
     }
 
     /// The rewrite riding along with an ask is what the user approves and what
