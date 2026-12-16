@@ -196,8 +196,8 @@ Servers without dynamic client registration need a client you registered yoursel
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `client_id` | string | Optional, client id of your registered app |
-| `client_secret` | string | Optional, for confidential clients (needs `client_id`) |
+| `client_id` | string | Optional, client id of your registered app; supports `${VAR}` |
+| `client_secret` | string | Optional, for confidential clients (needs `client_id`); supports `${VAR}`, so the secret can stay out of the file |
 | `callback_port` | u16 | Optional, pins the loopback port so the redirect URI can be pre-registered |
 | `callback_path` | string | Optional, loopback path of the redirect URI (default `/mcp/oauth/callback`) |
 | `callback_hostname` | string | Optional, loopback hostname of the redirect URI (default `127.0.0.1`) |
@@ -206,6 +206,8 @@ Servers without dynamic client registration need a client you registered yoursel
 Set `callback_port` when the server only accepts exact redirect URIs. Otherwise Maki falls back to its default port, then to any free port, so the redirect URI changes between runs. Set `callback_path` when the server registered a different path (e.g. `/callback`). Set `callback_hostname` to `localhost` when the server registered the name form instead of the IP (the listener still binds to 127.0.0.1).
 
 Set `callback_scheme = "https"` (needs `callback_port`) when the server only accepts https redirect URIs, such as `https://localhost:3119/callback`. Maki serves the callback with a self-signed certificate it makes for each login, so the browser warns once before the redirect lands. Proceed past the warning and the login finishes, in the TUI or in `maki mcp auth <server-name>`.
+
+Google's MCP servers (`https://gmailmcp.googleapis.com/mcp/v1` and friends) have no dynamic registration, so they need a Desktop-app OAuth client from Google Cloud. Maki adds `access_type=offline` and `prompt=consent` for accounts.google.com, since Google only issues refresh tokens with those.
 
 ### Headless machines
 
