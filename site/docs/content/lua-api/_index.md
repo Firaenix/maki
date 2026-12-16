@@ -4558,9 +4558,13 @@ On the generic ladder, a model whose API has no adaptive mode leaves
 Declared effort fields keep `adaptive` separate because their fragments can
 differ from the provider fallback.
 
+`context_window` is the window the session runs with, under any cap.
+`context_window_override` is the session's cap, nil when it has none.
+
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, thinking,
   thinking_shown, thinking_options, fast, supports_thinking,
-  supports_fast}`, or nil and an error.
+  supports_fast, context_window, context_window_override?}`, or nil and an
+  error.
 
 **Example:**
 
@@ -4600,9 +4604,10 @@ local specs = maki.model.available()
 maki.model.set({opts})
 ```
 
-Switches the focused session's model, thinking level, or fast mode. Fields
-you leave out stay as they are, so this doubles as a thinking-only switch.
-Answers with the new state, in the same shape `get` returns.
+Switches the focused session's model, thinking level, fast mode, or context
+window cap. Fields you leave out stay as they are, so this doubles as a
+thinking-only switch. Answers with the new state, in the same shape `get`
+returns.
 
 Requires the `session_settings` [plugin permission](#plugin-permissions).
 
@@ -4614,7 +4619,14 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 
   (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off;
 
-  - `fast` (`boolean`) Anthropic fast mode.
+  - `fast` (`boolean`) Anthropic fast mode;
+  - `context_window_override` (`integer|false`) caps this session's context
+
+  window in tokens, or `false` (or `0`) to lift the cap. A cap only lowers
+  the window, so a session compacts earlier. It is not `context_window`, the
+  effective window `get` reports, so `get` fed back into `set` never pins
+  it. Compaction reads the window that is left.
+
 
 **Returns:** (`table|nil`, `string|nil`) The new state, or nil and an error.
 
@@ -4623,6 +4635,7 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 ```lua
 maki.model.set("anthropic/claude-opus-4-6")
 maki.model.set({ spec = "zai/glm-5", thinking = "high" })
+maki.model.set({ context_window_override = 50000 })
 maki.keymap.set({ "n", "i" }, "<M-t>", function() maki.model.set({ thinking = "" }) end)
 ```
 
@@ -5104,8 +5117,8 @@ Every hook is optional and gets a `ctx` table as its first argument:
   plus an error the hook can return as its own.
 
 A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
-`maki.provider.http_error`. Maki then retries and honours `retry-after` as
-it does for a built-in provider.
+`maki.provider.http_error`. Maki then retries and honours `retry-after` and
+`x-should-retry` as it does for a built-in provider.
 
 {spec} fields:
 - `slug` (`string`) Required. Letters, digits, `_` and `-`, starting with a
@@ -5330,13 +5343,15 @@ maki.provider.http_error({res})
 
 Turn a failed `maki.net.request` response into a provider error. A hook
 returns it as `return nil, err`, and Maki handles it like a built-in
-provider's failure: a 429 or 5xx is retried and `retry-after` sets the
-wait. A hook that raises instead fails as a broken hook.
+provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait
+and `x-should-retry: false` skips it. A hook that raises instead fails as
+a broken hook.
 
 {res} fields:
 - `status` (`integer`) Required. The HTTP status.
 - `body` (`string`) Required. Becomes the error message.
-- `headers` (`table`) Only `retry-after` is read, case-insensitively.
+- `headers` (`table`) Only `retry-after` and `x-should-retry` are read,
+  case-insensitively.
 
 **Parameters:**
 
