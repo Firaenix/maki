@@ -14,6 +14,7 @@ use tokio::sync::mpsc::error::SendError;
 use crate::{
     headers::HeaderError,
     http::{error_chain, is_connect_failure},
+    providers::anthropic::DISPLAY_UPDATES_BETA,
     providers::opencode::{self, NonLoginError},
     retry::RetryKind,
 };
@@ -144,6 +145,8 @@ pub enum AgentError {
     Timeout { secs: u64 },
     #[error("compaction returned no summary")]
     EmptySummary,
+    #[error("compaction summary was cut off at its output limit")]
+    TruncatedSummary,
 }
 
 /// Everything the retry loop and the compaction path can tell about an error,
@@ -177,6 +180,7 @@ pub enum ErrorProjection {
     Cancelled,
     Timeout,
     EmptySummary,
+    TruncatedSummary,
 }
 
 impl AgentError {
@@ -207,6 +211,7 @@ impl AgentError {
             Self::Cancelled => ErrorProjection::Cancelled,
             Self::Timeout { .. } => ErrorProjection::Timeout,
             Self::EmptySummary => ErrorProjection::EmptySummary,
+            Self::TruncatedSummary => ErrorProjection::TruncatedSummary,
         }
     }
 
@@ -254,7 +259,8 @@ impl AgentError {
             | Self::Channel
             | Self::Json(_)
             | Self::Cancelled
-            | Self::EmptySummary => None,
+            | Self::EmptySummary
+            | Self::TruncatedSummary => None,
         }
     }
 
@@ -341,9 +347,11 @@ impl AgentError {
     }
 
     /// The endpoint does not take `thinking.display: "updates"`, like a
-    /// gateway that drops the beta header that enables it.
+    /// gateway that drops the beta header that turns it on, or one that
+    /// rejects that beta by name.
     pub fn is_display_updates_refused(&self) -> bool {
-        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status) && message.contains(THINKING_DISPLAY_PARAM))
+        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status)
+            && (message.contains(THINKING_DISPLAY_PARAM) || message.contains(DISPLAY_UPDATES_BETA)))
     }
 
     /// The server will not take the body as it is, and none of the narrower
@@ -459,6 +467,7 @@ impl AgentError {
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
             Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::TruncatedSummary => "compaction summary was cut off, history kept as is".into(),
         }
     }
 
@@ -1018,6 +1027,7 @@ mod tests {
 
     #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
     #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
+    #[test_case(400, "Unexpected value(s) `thinking-display-updates-2026-08-18` for the `anthropic-beta` header", true ; "beta_rejected")]
     #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
     #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
     fn is_display_updates_refused(status: u16, message: &str, expected: bool) {
@@ -1070,7 +1080,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 10;
+    const VARIANT_COUNT: usize = 11;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1144,6 +1154,7 @@ mod tests {
             AgentError::Cancelled,
             AgentError::Timeout { secs: TIMEOUT_SECS },
             AgentError::EmptySummary,
+            AgentError::TruncatedSummary,
         ]);
         corpus
     }

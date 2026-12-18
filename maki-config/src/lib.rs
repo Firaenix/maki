@@ -123,12 +123,14 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compaction",
     "completion",
     "deepseek",
     "edit",
     "glob",
     "grep",
     "index",
+    "languages",
     "list",
     "memory",
     "mistral",
@@ -162,9 +164,15 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
     "tensorx",
 ];
 
-/// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
-/// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+/// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
+/// register no tool, so their names stay free for MCP servers and are not valid tool names.
+pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "compaction",
+    "completion",
+    "languages",
+    "sessions",
+    "thinking",
+];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
@@ -417,7 +425,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Ceiling in tokens for every model that does not set its own window in providers.toml. A provider's context_window replaces it for that provider. Unset means no ceiling",
+        description: "Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size)",
     },
 ];
 
@@ -1507,7 +1515,7 @@ pub struct AgentConfig {
         default = ThinkingDisplay::Summarized,
         ty = "string",
         default_doc = "summarized",
-        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart"
+        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart"
     )]
     pub thinking_display: ThinkingDisplay,
 

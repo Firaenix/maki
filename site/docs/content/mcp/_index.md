@@ -94,7 +94,7 @@ One option lives at the top level of `mcp.toml`, outside any server:
 
 Every tool definition a server exposes costs context window space, on every request. Take Datadog's MCP server: with all toolsets on it ships over 100 tools, when a task often needs three.
 
-So Maki, like Claude Code, defers MCP tools by default. The model sees one small `tool_search` tool that lists the deferred names, searches when it actually needs something, and the matches stay loaded for the rest of the session. Resume a session and the tools it was using come back. Subagents keep their own loads, so their searches don't bloat your main conversation.
+So Maki, like Claude Code, defers MCP tools by default. The model sees one small `tool_search` tool that lists the deferred names, searches when it actually needs something, and the matches stay loaded for the rest of the session. Resume a session and the tools it was using come back. Subagents keep their own loads, so their searches do not bloat your main conversation.
 
 ```
 server ships 117 tool definitions
@@ -110,7 +110,7 @@ server ships 117 tool definitions
                  114 definitions never enter context
 ```
 
-You don't configure anything for this. Add the server as usual:
+You do not configure anything for this. Add the server as usual:
 
 ```toml
 [mcp.datadog]
@@ -159,13 +159,11 @@ Good for small servers you rely on every turn. On a big server it defeats the po
 
 ## Tool results
 
-Text and embedded text resources reach the model as they are. An image in PNG, JPEG, GIF or WebP reaches it as an image, and the result text has an `[image]` line in its place. Other binary content, such as audio, leaves a line like `[audio/wav omitted]`.
-
-A call made from `code_execution` or `batch` returns the text alone, with a note that the image was left out. Call the tool directly to see it.
+Images in PNG, JPEG, GIF or WebP reach the model as images. Other binary content, such as audio, becomes a line like `[audio/wav omitted]`. Calls made from `code_execution` or `batch` return text only, with a note where an image was, so the model has to call the tool directly to see it.
 
 ## Naming and namespacing
 
-Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names can't collide with built-in tools.
+Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names cannot collide with built-in tools.
 
 Permission rules for MCP tools use the same nested form under `[mcp.<server>]` in `permissions.toml`. See [Permissions](/docs/permissions/#mcp-tool-permissions).
 
@@ -198,8 +196,8 @@ Servers without dynamic client registration need a client you registered yoursel
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `client_id` | string | Optional, client id of your registered app; supports `${VAR}` |
-| `client_secret` | string | Optional, for confidential clients (needs `client_id`); supports `${VAR}`, so the secret can stay out of the file |
+| `client_id` | string | Optional, client id of your registered app |
+| `client_secret` | string | Optional, for confidential clients (needs `client_id`) |
 | `callback_port` | u16 | Optional, pins the loopback port so the redirect URI can be pre-registered |
 | `callback_path` | string | Optional, loopback path of the redirect URI (default `/mcp/oauth/callback`) |
 | `callback_hostname` | string | Optional, loopback hostname of the redirect URI (default `127.0.0.1`) |
@@ -208,8 +206,6 @@ Servers without dynamic client registration need a client you registered yoursel
 Set `callback_port` when the server only accepts exact redirect URIs. Otherwise Maki falls back to its default port, then to any free port, so the redirect URI changes between runs. Set `callback_path` when the server registered a different path (e.g. `/callback`). Set `callback_hostname` to `localhost` when the server registered the name form instead of the IP (the listener still binds to 127.0.0.1).
 
 Set `callback_scheme = "https"` (needs `callback_port`) when the server only accepts https redirect URIs, such as `https://localhost:3119/callback`. Maki serves the callback with a self-signed certificate it makes for each login, so the browser warns once before the redirect lands. Proceed past the warning and the login finishes, in the TUI or in `maki mcp auth <server-name>`.
-
-Google's MCP servers (`https://gmailmcp.googleapis.com/mcp/v1` and friends) have no dynamic registration, so they need a Desktop-app OAuth client from Google Cloud. Maki adds `access_type=offline` and `prompt=consent` for accounts.google.com, since Google only issues refresh tokens with those.
 
 ### Headless machines
 
