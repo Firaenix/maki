@@ -532,7 +532,7 @@ function M.refresh(st)
   -- Completion holds no `run`, so Enter would refuse a `!` line it wrote
   -- into. The shell would also read a path with a space or a `;` in it as
   -- more than one word.
-  if not start or st.text:match("^%s*[/!]") then
+  if not start or trigger == "/" or st.text:match("^%s*[/!]") then
     return M.close()
   end
 

@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
+use maki_agent::command::CommandOutput;
 use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
@@ -1204,7 +1205,28 @@ impl EventHandle {
             command,
             args,
             depth,
+            headless: None,
         });
+    }
+
+    pub async fn run_headless_command(
+        &self,
+        session: MakiId,
+        plugin: Arc<str>,
+        command: Arc<str>,
+        args: String,
+    ) -> Result<CommandOutput, String> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.prio_tx.send(Request::RunCommand {
+            plugin,
+            command,
+            args,
+            depth: 0,
+            headless: Some((session, reply)),
+        });
+        result
+            .await
+            .map_err(|_| "command handler unavailable".to_owned())?
     }
 
     pub async fn package_context(&self) -> Result<crate::pack::PackContext, String> {
@@ -1599,6 +1621,7 @@ mod tests {
                 command,
                 args,
                 depth,
+                headless: None,
             } => {
                 assert_eq!(plugin.as_ref(), "myplugin");
                 assert_eq!(command.as_ref(), "/greet");
@@ -1607,6 +1630,43 @@ mod tests {
             }
             _ => panic!("expected RunCommand"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn headless_commands_keep_prompt_and_output_in_the_invoking_session() {
+        let host =
+            PluginHost::start(Arc::new(ToolRegistry::new()), Interaction::None, false).unwrap();
+        let mut changes = host.command_reader().subscribe();
+        host.load_source(
+            "example",
+            r#"
+            maki.api.register_command({ name = "shortcut", nargs = "*", handler = function(opts)
+                assert(opts.session == maki.session.current())
+                local ok, err = maki.session.prompt("wrong", { session = "elsewhere" })
+                assert(not ok and err)
+                maki.notify(opts.session)
+                maki.async.sleep(0)
+                assert(maki.session.prompt(opts.args) == "started")
+                assert(not maki.session.prompt("duplicate"))
+            end })
+        "#,
+        )
+        .unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        let events = host.event_handle();
+        let first = MakiId::generate();
+        let second = MakiId::generate();
+        let run = |session, text: &str| {
+            events.run_headless_command(session, "example".into(), "/shortcut".into(), text.into())
+        };
+        let (a, b) = tokio::join!(run(first, "one"), run(second, "two"));
+        for (result, id, text) in [(a, first, "one"), (b, second, "two")] {
+            let output = result.unwrap();
+            assert_eq!(output.messages, [id.to_string()]);
+            assert_eq!(output.prompt.as_deref(), Some(text));
+        }
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[test]

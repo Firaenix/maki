@@ -905,6 +905,17 @@ case("trigger_opens_on_any_listed_character", function()
   eq(Trigger.may_open("see x", 5), false)
 end)
 
+case("the_command_palette_owns_slashes_even_when_a_source_offers_them", function()
+  harness(function(h)
+    local skills = source("skills", "/", { { text = "/test" } })
+    Menu.refresh(h.input)
+    eq(Menu.session_id(), SESSION)
+    Menu.refresh({ text = "use /", cursor = 5, version = 5, session_id = SESSION })
+    eq(Menu.session_id(), nil)
+    eq(#skills.calls, 0)
+  end)
+end)
+
 case("a_source_answers_the_trigger_it_listens_on", function()
   local issues
   local h = harness(function(hh)

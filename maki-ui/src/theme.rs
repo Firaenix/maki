@@ -489,6 +489,14 @@ pub struct Theme {
     pub item_match_selected: Style,
     pub panel_border: Style,
     pub panel_title: Style,
+    pub command_panel: Style,
+    pub command_border: Style,
+    pub command_title: Style,
+    pub command_item: Style,
+    pub command_desc: Style,
+    pub command_selected: Style,
+    pub command_match: Style,
+    pub command_match_selected: Style,
     pub cursor: Style,
     pub input_border: Style,
     pub accent: Style,
@@ -839,6 +847,17 @@ impl Theme {
             s => s,
         };
 
+        let highlight = |key: &str, base: Style| {
+            if let Some(def) = ui.get(key) {
+                resolve_style(def, &palette)
+            } else {
+                base.fg(style("accent").fg.unwrap_or_default())
+                    .add_modifier(Modifier::BOLD)
+            }
+        };
+        let command_item = style_or("command_item", "item");
+        let command_selected = style_or("command_selected", "item_selected");
+
         Ok(Self {
             name: String::new(),
             background: color("background"),
@@ -915,28 +934,21 @@ impl Theme {
             item_selected: style("item_selected"),
             item: style("item"),
             item_desc: style("item_desc"),
-            item_match: {
-                let s = style("item_match");
-                if s == Style::default() {
-                    style("item")
-                        .fg(style("accent").fg.unwrap_or_default())
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    s
-                }
-            },
-            item_match_selected: {
-                let s = style("item_match_selected");
-                if s == Style::default() {
-                    style("item_selected")
-                        .fg(style("accent").fg.unwrap_or_default())
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    s
-                }
-            },
+            item_match: highlight("item_match", style("item")),
+            item_match_selected: highlight("item_match_selected", style("item_selected")),
             panel_border: style("panel_border"),
             panel_title: style("panel_title"),
+            command_panel: Style::new()
+                .bg(color("background"))
+                .patch(style("command_panel")),
+            command_border: style_or("command_border", "panel_border"),
+            command_title: style_or("command_title", "panel_title"),
+            command_item,
+            command_desc: style_or("command_desc", "item_desc"),
+            command_selected,
+            command_match: highlight("item_match", command_item).patch(style("command_match")),
+            command_match_selected: highlight("item_match_selected", command_selected)
+                .patch(style("command_match_selected")),
             cursor,
             input_border: style("input_border"),
             accent: style("accent"),
@@ -1226,6 +1238,34 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         let t = Theme::from_toml(toml).unwrap();
         assert_eq!(t.scrollbar_thumb.fg, Some(Color::Rgb(0xff, 0x00, 0xff)));
         assert_eq!(t.scrollbar_thumb.bg, Some(Color::Reset));
+    }
+
+    #[test]
+    fn command_palette_styles_layer_over_the_theme_without_changing_other_pickers() {
+        let t = Theme::from_toml(
+            r##"
+[ui]
+panel_border = { fg = "#aa1122" }
+command_border = { modifiers = ["bold"] }
+command_panel = { bg = "#332211" }
+item_selected = { bg = "#123456" }
+command_selected = { bg = "#654321" }
+command_match_selected = { fg = "#fedcba" }
+"##,
+        )
+        .unwrap();
+        assert_eq!(
+            t.command_border,
+            t.panel_border.add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(t.command_panel.bg, Some(Color::Rgb(0x33, 0x22, 0x11)));
+        assert_eq!(t.item_selected.bg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert_eq!(t.command_selected.bg, Some(Color::Rgb(0x65, 0x43, 0x21)));
+        assert_eq!(t.command_match_selected.bg, t.command_selected.bg);
+        assert_eq!(
+            t.command_match_selected.fg,
+            Some(Color::Rgb(0xfe, 0xdc, 0xba))
+        );
     }
 
     #[test]

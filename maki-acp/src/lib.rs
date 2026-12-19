@@ -39,6 +39,7 @@ pub struct ProjectStack {
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
+    pub command_host: Option<Arc<dyn commands::CommandHost>>,
     /// Folders the global `init.lua` answered for in advance. ACP never asks,
     /// so this is the only yes a cwd with no stored decision can get.
     pub trust_policy: Arc<TrustConfig>,
@@ -71,8 +72,6 @@ pub struct AcpParams {
     /// server is long lived, so closing the session stops them.
     pub background: Option<Duration>,
     pub host_prompt: HostPrompt,
-    /// `false` (`--no-commands`) skips custom command discovery, so only
-    /// `/compact` and MCP prompts are advertised.
     pub commands: bool,
     /// Firing it shuts the server down as end of input does, without waiting
     /// for the client to close stdin.

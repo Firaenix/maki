@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::McpPromptInfo;
+use crate::{McpPromptInfo, McpSkillInfo};
 
 const COMMANDS_DIR: &str = "commands";
 const PROJECT_COMMAND_DIRS: &[&str] = &[".maki/commands", ".claude/commands"];
@@ -205,6 +205,43 @@ impl fmt::Display for PromptCommand<'_> {
             Self::Mcp(prompt) => f.write_str(&prompt.display_name),
         }
     }
+}
+
+#[derive(Default)]
+pub struct CommandOutput {
+    pub prompt: Option<String>,
+    pub messages: Vec<String>,
+}
+
+pub fn skill_slash_names<'a>(
+    custom: &[CustomCommand],
+    prompts: &[McpPromptInfo],
+    skills: &[McpSkillInfo],
+    reserved: impl IntoIterator<Item = &'a str>,
+) -> Vec<(usize, String)> {
+    let mut taken: HashSet<_> = reserved.into_iter().map(str::to_ascii_lowercase).collect();
+    for (_, command) in PromptCommand::catalog(custom, prompts) {
+        taken.insert(command.slash_name().to_ascii_lowercase());
+    }
+    let mut counts = HashMap::<_, usize>::new();
+    for skill in skills {
+        *counts.entry(skill.name.to_ascii_lowercase()).or_default() += 1;
+    }
+    let mut names = Vec::with_capacity(skills.len());
+    for (i, skill) in skills.iter().enumerate() {
+        let short = format!("/{}", skill.name);
+        let name = if counts[&skill.name.to_ascii_lowercase()] == 1
+            && !taken.contains(&short.to_ascii_lowercase())
+        {
+            short
+        } else {
+            format!("/{}:{}", skill.server, skill.name)
+        };
+        if taken.insert(name.to_ascii_lowercase()) {
+            names.push((i, name));
+        }
+    }
+    names
 }
 
 pub fn discover_commands(cwd: &Path) -> Vec<CustomCommand> {

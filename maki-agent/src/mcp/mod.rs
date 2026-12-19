@@ -515,8 +515,6 @@ pub struct McpHandle {
     /// copied into every republished `ToolIndex`.
     defer_tools: usize,
     skills_enabled: bool,
-    /// Nothing is ever sent on it. `run` drops the sender once the first
-    /// connect pass has published, and that disconnect is the signal.
     ready_rx: watch::Receiver<()>,
 }
 
@@ -854,7 +852,14 @@ impl McpHandle {
     /// before building a request's tool list, or an early prompt ships without
     /// the MCP tools.
     pub async fn ready(&self) {
-        let _ = self.ready_rx.clone().changed().await;
+        let mut updates = self.startup_updates();
+        while updates.changed().await.is_ok() {}
+    }
+
+    pub fn startup_updates(&self) -> watch::Receiver<()> {
+        let mut updates = self.ready_rx.clone();
+        updates.mark_unchanged();
+        updates
     }
 
     pub fn reader(&self) -> McpSnapshotReader {
@@ -1281,6 +1286,9 @@ async fn run(
         }
         inner.generation += 1;
         publish(&inner, &index, &snapshot);
+        if let Some(tx) = &ready {
+            tx.send_replace(());
+        }
     }
     drop(connects);
     shutdown_all(&mut inner).await;
@@ -1994,6 +2002,7 @@ mod tests {
     use config::{
         DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig, RawStdioFields, RawTransport,
     };
+    use futures::poll;
     use maki_providers::Role;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2746,6 +2755,23 @@ mod tests {
         let mut tools_b = json!([]);
         session_b.extend_tools(&mut tools_b, ToolDeferral::Client);
         assert_eq!(tool_names(&tools_b), vec![TOOL_SEARCH_TOOL_NAME]);
+    }
+
+    #[tokio::test]
+    async fn startup_updates_do_not_release_ready_until_the_last_server() {
+        let mut handle = McpHandle::for_test(unbounded_channel().0);
+        let (tx, rx) = watch::channel(());
+        handle.ready_rx = rx;
+        let mut updates = handle.startup_updates();
+        let ready = handle.ready();
+        tokio::pin!(ready);
+        assert!(poll!(&mut ready).is_pending());
+        tx.send(()).unwrap();
+        updates.changed().await.unwrap();
+        assert!(poll!(&mut ready).is_pending());
+        drop(tx);
+        assert!(poll!(&mut ready).is_ready());
+        assert!(updates.changed().await.is_err());
     }
 
     /// `ready` carries the correctness of connecting in the background: a prompt

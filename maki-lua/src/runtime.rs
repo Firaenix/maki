@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
+use maki_agent::command::CommandOutput;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
@@ -78,7 +79,7 @@ use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snap
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
     LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
-    as_plugin_load, ui_send,
+    as_plugin_load, run_headless, ui_send,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
 use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
@@ -582,6 +583,7 @@ pub enum Request {
         /// How many `maki.api.run_command` hops led here. It seeds the
         /// handler's [`Lineage::command_depth`], so an alias cycle runs out.
         depth: u8,
+        headless: Option<(MakiId, oneshot::Sender<Result<CommandOutput, String>>)>,
     },
     /// Session whose prompt is being built, if any; see `run_hint_callback`.
     CollectPromptSlots {
@@ -6245,6 +6247,7 @@ pub fn spawn(
                             command,
                             args,
                             depth,
+                            headless,
                         } => {
                             let handler_fn =
                                 rt.lua.app_data_ref::<CommandHandlerMap>().and_then(|m| {
@@ -6254,6 +6257,7 @@ pub fn spawn(
                             if let Some(func) = handler_fn {
                                 let lua = rt.lua.clone();
                                 spawn_local(async move {
+                                    let session = headless.as_ref().map(|(id, _)| *id);
                                     let run = async {
                                         let opts = lua.create_table()?;
                                         opts.set(
@@ -6261,9 +6265,19 @@ pub fn spawn(
                                             lua.create_sequence_from(args.split_whitespace())?,
                                         )?;
                                         opts.set("args", args)?;
+                                        if let Some(session) = session {
+                                            opts.set("session", session.to_string())?;
+                                        }
                                         func.call_async::<()>(opts).await
                                     };
-                                    if let Err(e) = run_command_scoped(&lua, depth, run).await {
+                                    let run = run_command_scoped(&lua, depth, run);
+                                    if let Some((id, mut reply)) = headless {
+                                        tokio::select! {
+                                            biased;
+                                            () = reply.closed() => {}
+                                            result = run_headless(id, run) => { let _ = reply.send(result); }
+                                        }
+                                    } else if let Err(e) = run.await {
                                         tracing::warn!(plugin = %plugin, command = %command, error = %e, "command handler failed");
                                     }
                                 });

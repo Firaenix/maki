@@ -61,7 +61,9 @@ use crate::components::{
 };
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
+use crate::text_buffer::{
+    RuleSet, TextBuffer, Writers, is_newline_key, normalize_line_endings, sanitize,
+};
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
@@ -1742,7 +1744,7 @@ impl App {
         sight: Sight,
         caller: Option<&PluginReach>,
     ) -> PaletteKey {
-        if !self.input_focused() || is_ctrl(&key) {
+        if !self.input_focused() || is_ctrl(&key) || is_newline_key(&key) {
             return PaletteKey::Passthrough;
         }
         if key.code == KeyCode::Enter
@@ -1756,24 +1758,36 @@ impl App {
                 return PaletteKey::Refused(refusal);
             }
         }
-        match self.command_palette.handle_key(key, &self.input_box.buffer) {
-            CommandAction::Consumed => PaletteKey::Swallowed,
+        let cmd = match self.command_palette.handle_key(key, &self.input_box.buffer) {
+            CommandAction::Consumed => return PaletteKey::Swallowed,
             CommandAction::Execute(cmd) => {
-                // Commands act on the session, so the main chat comes to
-                // front. Clear the box first, or the command would stay
-                // behind as the subagent chat's draft.
                 self.input_box.discard();
-                self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(self.execute_command(cmd, 0))
+                cmd
             }
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
                 self.input_box.buffer.move_to_end();
                 self.input_changed(InputWriter::Anyone);
-                PaletteKey::Handled(vec![])
+                return PaletteKey::Handled(vec![]);
             }
-            CommandAction::Passthrough => PaletteKey::Passthrough,
-        }
+            CommandAction::Inline(edit, command) => {
+                let version = self.input_box.buffer.version();
+                if let Err(err) = self
+                    .input_box
+                    .apply_edits(version, vec![edit], None, None, None)
+                {
+                    return PaletteKey::Refused(err);
+                }
+                self.input_changed(InputWriter::Anyone);
+                let Some(cmd) = command else {
+                    return PaletteKey::Handled(vec![]);
+                };
+                cmd
+            }
+            CommandAction::Passthrough => return PaletteKey::Passthrough,
+        };
+        self.set_active_chat(MAIN_CHAT);
+        PaletteKey::Handled(self.execute_command(cmd, 0))
     }
 
     /// While a turn runs the plan can still change under the form, and the

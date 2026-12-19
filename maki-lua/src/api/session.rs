@@ -26,7 +26,8 @@ use tokio::task::{spawn_blocking, yield_now};
 
 use crate::api::image::LuaImage;
 use crate::api::util::command::{
-    NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_reachable, ui_roundtrip,
+    NO_UI_ERR, SessionRequest, UiAction, command_session, ui_json_roundtrip, ui_reachable,
+    ui_roundtrip,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, json_to_lua_exact, lua_to_json};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
@@ -239,6 +240,7 @@ async fn read(
         Some(t) => t.opt::<String>("session")?,
         None => None,
     };
+    let id = id.or_else(|| command_session().map(|id| id.to_string()));
     // A headless driver installs a provider for the one session it runs. The
     // UI leaves the slot empty and answers from its event loop, which owns
     // the live runtimes. The slot is asked in its own statement, so its
@@ -272,6 +274,9 @@ pub(crate) async fn focused_session(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
 ) -> Result<String, String> {
+    if let Some(session) = command_session() {
+        return Ok(session.to_string());
+    }
     // Asked in its own statement, so the borrow of the app data ends before
     // the roundtrip below parks the task.
     let headless = lua

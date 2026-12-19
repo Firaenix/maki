@@ -21,7 +21,7 @@ use agent_client_protocol_schema::v1::{
 };
 use color_eyre::eyre::Context;
 use futures::future::join_all;
-use maki_agent::command::{CustomCommand, discover_commands};
+use maki_agent::command::{COMMAND_PREFIX, CommandOutput, CustomCommand, discover_commands};
 use maki_agent::headless::{
     self, BackgroundMode, InputSender, InteractiveHandle, InteractiveParams, SessionInput,
     SessionStop, Unwoken,
@@ -53,16 +53,20 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::sync::{oneshot, watch};
+use tokio::task::{self, JoinHandle, spawn_blocking};
+use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
-use crate::commands::{self, Invocation};
+use crate::commands::{self, CommandHost, Invocation};
 use crate::router::{EventSink, Relay, RelayEvent};
 use crate::{AcpParams, ProjectStack, elicitation, methods, permissions, translate};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
+const COMMAND_DISCOVERY_WAIT: Duration = Duration::from_millis(480);
+const COMMAND_BATCH_WINDOW: Duration = Duration::from_millis(16);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Turns already recorded were priced when they ran. `always_fast` is a live
 /// config value, so reading it here would reprice history the user paid for at
 /// standard rates. New turns still honour it.
@@ -82,6 +86,7 @@ static NEXT_OUTGOING_REQUEST_ID: AtomicI64 = AtomicI64::new(FIRST_OUTGOING_REQUE
 #[derive(Default)]
 struct Pending {
     prompt: Option<RequestId>,
+    command: Option<(RequestId, AbortOnDropHandle<()>)>,
     asks: HashMap<i64, Ask>,
 }
 
@@ -490,40 +495,64 @@ fn advertise_commands(srv: &mut Server, sid: &SessionId) {
     let Some(session) = srv.sessions.get_mut(sid) else {
         return;
     };
-    let snapshot = session.mcp_prompts.load_full();
-    let update =
-        commands::available_commands(&session.commands, &snapshot.prompts, &snapshot.skills);
-    session_update(&srv.out_tx, sid, update);
-    if let Some(mcp) = &session.mcp {
-        let watch = watch_prompt_commands(
-            mcp.clone(),
-            snapshot.generation,
-            Arc::clone(&session.commands),
-            sid.clone(),
-            srv.out_tx.downgrade(),
-        );
-        session.commands_watch = Some(AbortOnDropHandle::new(watch));
-    }
+    let watch = watch_prompt_commands(
+        session.mcp.clone(),
+        session.mcp_prompts.clone(),
+        srv.stack.command_host.clone(),
+        Arc::clone(&session.commands),
+        sid.clone(),
+        srv.out_tx.downgrade(),
+    );
+    session.commands_watch = Some(AbortOnDropHandle::new(watch));
 }
 
 /// Weak, so a watch on a server that never connects cannot keep `serve()`
 /// alive.
 fn watch_prompt_commands(
-    mcp: McpHandle,
-    seen: u64,
+    mcp: Option<McpHandle>,
+    reader: McpSnapshotReader,
+    host: Option<Arc<dyn CommandHost>>,
     custom: Arc<[CustomCommand]>,
     sid: SessionId,
     out_tx: WeakUnboundedSender<Value>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        mcp.ready().await;
-        let snapshot = mcp.reader().load_full();
-        if snapshot.generation == seen {
-            return;
-        }
-        if let Some(out_tx) = out_tx.upgrade() {
-            let update = commands::available_commands(&custom, &snapshot.prompts, &snapshot.skills);
-            session_update(&out_tx, &sid, update);
+        let closed = || watch::channel(()).1;
+        let mut plugins = host.as_ref().map_or_else(closed, |host| host.subscribe());
+        let mut servers = mcp.as_ref().map_or_else(closed, McpHandle::startup_updates);
+        let startup = async {
+            if host.is_some() {
+                let _ = plugins.changed().await;
+            }
+            if let Some(mcp) = &mcp {
+                mcp.ready().await;
+            }
+        };
+        let _ = timeout(COMMAND_DISCOVERY_WAIT, startup).await;
+        let mut previous = None;
+        loop {
+            if host.is_some() || mcp.is_some() {
+                sleep(COMMAND_BATCH_WINDOW).await;
+            }
+            plugins.mark_unchanged();
+            servers.mark_unchanged();
+            let snapshot = reader.load_full();
+            let hosted = host
+                .as_ref()
+                .map(|host| host.commands())
+                .unwrap_or_default();
+            let update =
+                commands::available_commands(&custom, &snapshot.prompts, &snapshot.skills, &hosted);
+            if previous.as_ref() != Some(&update) {
+                let Some(tx) = out_tx.upgrade() else { return };
+                session_update(&tx, &sid, update.clone());
+                previous = Some(update);
+            }
+            tokio::select! {
+                Ok(()) = servers.changed() => {}
+                Ok(()) = plugins.changed() => {}
+                else => return,
+            }
         }
     })
 }
@@ -1014,7 +1043,14 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
         let _ = watch.await;
     }
     // The pump owed this prompt its answer, and nothing else will give it.
-    if let Some(id) = pending.lock().unwrap().prompt.take() {
+    let unfinished = {
+        let mut pending = pending.lock().unwrap();
+        pending
+            .prompt
+            .take()
+            .or_else(|| pending.command.take().map(|(id, _)| id))
+    };
+    if let Some(id) = unfinished {
         let resp = PromptResponse::new(StopReason::Cancelled);
         srv.respond(id, Ok(AgentResponse::PromptResponse(resp)));
     }
@@ -1109,7 +1145,7 @@ fn handle_prompt(
     // `input_tx` is unbounded, so a second prompt would queue happily and
     // overwrite the first id, leaving that request unanswered forever.
     let mut pending = session.pending.lock().unwrap();
-    if pending.prompt.is_some() {
+    if pending.prompt.is_some() || pending.command.is_some() {
         return Err(AcpError::new(-32603, "a prompt is already running"));
     }
 
@@ -1118,11 +1154,17 @@ fn handle_prompt(
         _ => ("", req.prompt.as_slice()),
     };
     let snapshot = session.mcp_prompts.load_full();
+    let host = srv.stack.command_host.as_ref();
+    let hosted = host
+        .filter(|_| command_line.trim_start().starts_with(COMMAND_PREFIX))
+        .map(|host| host.commands())
+        .unwrap_or_default();
     let invocation = match commands::parse(
         command_line,
         &session.commands,
         &snapshot.prompts,
         &snapshot.skills,
+        &hosted,
     ) {
         Ok(invocation) => invocation,
         Err(usage) => {
@@ -1145,14 +1187,26 @@ fn handle_prompt(
             InputSource::Acp,
         );
         input.prompt = prompt.map(Box::new);
-        SessionInput::Prompt(input)
+        input
     };
     let input = match invocation {
-        None => prompt_input("", &req.prompt, None),
+        None => prompt_input("", &req.prompt, None).into(),
+        Some(Invocation::Lua(command)) => {
+            let host = host.ok_or_else(AcpError::internal_error)?;
+            let job = run_plugin_command(
+                session,
+                req.session_id,
+                srv.out_tx.clone(),
+                host.run(session.handle.session_id.id(), command),
+                prompt_input("", rest, None),
+            );
+            pending.command = Some((id.clone(), job));
+            return Ok(None);
+        }
         Some(Invocation::Compact { instructions }) => SessionInput::Compact(instructions),
-        Some(Invocation::Prompt { message }) => prompt_input(&message, rest, None),
+        Some(Invocation::Prompt { message }) => prompt_input(&message, rest, None).into(),
         Some(Invocation::McpPrompt(prompt)) => {
-            prompt_input(command_line.trim(), rest, Some(prompt))
+            prompt_input(command_line.trim(), rest, Some(prompt)).into()
         }
     };
 
@@ -1163,6 +1217,52 @@ fn handle_prompt(
         .map_err(|_| AcpError::new(-32603, "session ended"))?;
     pending.prompt = Some(id.clone());
     Ok(None)
+}
+
+fn run_plugin_command(
+    session: &SessionState,
+    sid: SessionId,
+    out_tx: UnboundedSender<Value>,
+    run: impl Future<Output = Result<CommandOutput, String>> + Send + 'static,
+    mut input: AgentInput,
+) -> AbortOnDropHandle<()> {
+    let state = Arc::downgrade(&session.pending);
+    let input_tx = session.handle.input_tx.clone();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let result = timeout(COMMAND_TIMEOUT, run)
+            .await
+            .unwrap_or_else(|_| Err("Command timed out.".into()));
+        let Some(state) = state.upgrade() else { return };
+        let mut pending = state.lock().unwrap();
+        let Some((id, _)) = pending
+            .command
+            .take_if(|(_, job)| job.abort_handle().id() == task::id())
+        else {
+            return;
+        };
+        let report = |text: &str| session_update(&out_tx, &sid, translate::text_delta(text));
+        match result {
+            Ok(output) => {
+                if !output.messages.is_empty() {
+                    report(&output.messages.join("\n"));
+                }
+                if let Some(mut message) = output.prompt {
+                    if !input.message.is_empty() {
+                        append(&mut message, &input.message);
+                    }
+                    input.message = message;
+                    if input_tx.send(input).is_ok() {
+                        pending.prompt = Some(id);
+                        return;
+                    }
+                    report("Session ended.");
+                }
+            }
+            Err(error) => report(&error),
+        }
+        let response = AgentResponse::PromptResponse(PromptResponse::new(StopReason::EndTurn));
+        send(&out_tx, Response::<AgentResponse>::new(id, Ok(response)));
+    }))
 }
 
 fn handle_set_mode(srv: &mut Server, raw: &Value) -> Result<AgentResponse, AcpError> {
@@ -1233,7 +1333,15 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
             // and may be parked on one, and a stale answer is tagged, so
             // whoever waits next drops it.
             Ok(req) => match srv.sessions.get(&req.session_id) {
-                Some(session) => session.handle.canceller.cancel(),
+                Some(session) => {
+                    let mut pending = session.pending.lock().unwrap();
+                    if let Some((id, _)) = pending.command.take() {
+                        let response = PromptResponse::new(StopReason::Cancelled);
+                        srv.respond(id, Ok(AgentResponse::PromptResponse(response)));
+                    } else {
+                        session.handle.canceller.cancel();
+                    }
+                }
                 None => warn!(session_id = %req.session_id, "cancel for an unknown session"),
             },
             Err(e) => warn!(error = ?e, "unreadable session/cancel"),
@@ -1622,7 +1730,9 @@ mod tests {
     use std::sync::LazyLock;
     use std::sync::mpsc::sync_channel;
 
+    use crate::commands::{HostCommand, LuaCommand};
     use agent_client_protocol_schema::v1::ErrorCode;
+    use futures::future::BoxFuture;
     use maki_agent::command::{COMPACT_NAME, CommandScope};
     use maki_agent::headless::SessionEnd;
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
@@ -1956,6 +2066,7 @@ mod tests {
             defaults: SessionDefaults::default(),
             model_policy: Arc::default(),
             plugin_rules: Arc::default(),
+            command_host: None,
             trust_policy: Arc::default(),
             yolo: false,
             on_session_end: None,
@@ -3631,10 +3742,12 @@ mod tests {
         };
         answer_open(&mut srv, RequestId::Number(REQUEST_ID), Ok(opened));
 
-        let wire = drain(&mut out_rx);
-        assert_eq!(wire.len(), 2, "{wire:?}");
-        assert_eq!(wire[0]["id"], REQUEST_ID);
-        let update = &wire[1]["params"]["update"];
+        assert_eq!(out_rx.try_recv().unwrap()["id"], REQUEST_ID);
+        let notification = timeout(STDIN_DEADLOCK_TIMEOUT, out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let update = &notification["params"]["update"];
         assert_eq!(update["sessionUpdate"], COMMANDS_UPDATE);
         let names: Vec<_> = update["availableCommands"]
             .as_array()
@@ -3719,23 +3832,158 @@ mod tests {
         assert_eq!(pending_prompt(&srv), None);
     }
 
+    struct TestCommands {
+        names: Mutex<Vec<&'static str>>,
+        changes: watch::Sender<()>,
+    }
+
+    impl TestCommands {
+        fn install(srv: &mut Server) -> Arc<Self> {
+            let host = Arc::new(Self {
+                names: Mutex::new(vec!["/shortcut", "/notice", "/wait"]),
+                changes: watch::Sender::new(()),
+            });
+            srv.stack.command_host = Some(host.clone());
+            host
+        }
+    }
+
+    impl CommandHost for TestCommands {
+        fn commands(&self) -> Vec<HostCommand> {
+            self.names
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&name| HostCommand {
+                    name: name.into(),
+                    description: name.into(),
+                    plugin: Some("example".into()),
+                    max_args: usize::MAX,
+                })
+                .collect()
+        }
+
+        fn subscribe(&self) -> watch::Receiver<()> {
+            self.changes.subscribe()
+        }
+
+        fn run(
+            &self,
+            session: MakiId,
+            command: LuaCommand,
+        ) -> BoxFuture<'static, Result<CommandOutput, String>> {
+            Box::pin(async move {
+                match command.name.as_ref() {
+                    "/wait" => future::pending().await,
+                    "/notice" => Ok(CommandOutput {
+                        messages: vec![command.args],
+                        prompt: None,
+                    }),
+                    _ => Ok(CommandOutput {
+                        prompt: Some(format!("{session} {}", command.args)),
+                        messages: vec![],
+                    }),
+                }
+            })
+        }
+    }
+
     #[tokio::test]
-    async fn prompts_that_land_later_are_advertised_again() {
-        let (srv, mut out_rx) = empty_server();
-        let mcp = McpHandle::clone(&test_support::stub_session(&[]));
-        let unseen = mcp.reader().load().generation.wrapping_add(1);
-        let sid = SessionId::from(UNKNOWN_SESSION_ID);
+    async fn late_shortcuts_republish_the_full_catalogue() {
+        let (mut srv, mut out_rx) = empty_server();
+        let host = TestCommands::install(&mut srv);
+        let mut fixture = command_session();
+        fixture.state.mcp = Some(McpHandle::clone(&test_support::stub_session(&[])));
+        let sid = install(&mut srv, fixture.state);
+        advertise_commands(&mut srv, &sid);
+        for late in [false, true] {
+            if late {
+                host.names.lock().unwrap().push("/deferred");
+                host.changes.send(()).unwrap();
+            }
+            let notification = timeout(STDIN_DEADLOCK_TIMEOUT, out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let update = &notification["params"]["update"];
+            assert_eq!(update["sessionUpdate"], COMMANDS_UPDATE);
+            let names: Vec<_> = update["availableCommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cmd| cmd["name"].as_str().unwrap())
+                .collect();
+            assert!(names.starts_with(&[COMPACT_NAME, PROJECT_REVIEW, GREET, "shortcut"]));
+            assert_eq!(names.contains(&"deferred"), late);
+        }
+    }
 
-        watch_prompt_commands(mcp, unseen, Arc::default(), sid, srv.out_tx.downgrade())
+    #[tokio::test]
+    async fn plugin_command_prompt_stays_in_its_turn_with_attachments() {
+        let (mut srv, out_rx) = empty_server();
+        TestCommands::install(&mut srv);
+        let mut fixture = fixture_session();
+        let id = fixture.state.handle.session_id.id();
+        let sid = install(&mut srv, fixture.state);
+        let blocks = vec![
+            ContentBlock::from("/shortcut run"),
+            ContentBlock::from(ATTACHED_TEXT),
+        ];
+        let raw = with_params(PromptRequest::new(sid, blocks));
+        let prompt_id = RequestId::Number(PROMPT_ID);
+        assert!(handle_prompt(&mut srv, &raw, &prompt_id).unwrap().is_none());
+        let (_, input) = timeout(STDIN_DEADLOCK_TIMEOUT, fixture.input_rx.recv())
             .await
+            .unwrap()
             .unwrap();
-
-        let wire = drain(&mut out_rx);
-        assert_eq!(wire.len(), 1, "{wire:?}");
         assert_eq!(
-            wire[0]["params"]["update"]["sessionUpdate"],
-            COMMANDS_UPDATE
+            agent_input(Some(input)).message,
+            format!("{id} run\n{ATTACHED_TEXT}")
         );
+        assert_eq!(pending_prompt(&srv), Some(prompt_id));
+        assert!(out_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_plugin_releases_only_its_prompt_and_allows_the_next_command() {
+        let (mut srv, mut out_rx) = empty_server();
+        TestCommands::install(&mut srv);
+        let fixture = fixture_session();
+        let sid = install(&mut srv, fixture.state);
+        let request = |line: &'static str| {
+            with_params(PromptRequest::new(
+                sid.clone(),
+                vec![ContentBlock::from(line)],
+            ))
+        };
+        let id = RequestId::Number(PROMPT_ID);
+        assert!(
+            handle_prompt(&mut srv, &request("/wait"), &id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(handle_prompt(&mut srv, &request("/notice busy"), &id).is_err());
+        handle_notification(&srv, "session/cancel", &cancel_notification(&sid));
+        assert_eq!(
+            out_rx.try_recv().unwrap()["result"]["stopReason"],
+            "cancelled"
+        );
+        assert!(
+            handle_prompt(&mut srv, &request("/notice hello"), &id)
+                .unwrap()
+                .is_none()
+        );
+        let next = timeout(STDIN_DEADLOCK_TIMEOUT, out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["params"]["update"]["content"]["text"], "hello");
+        let end = timeout(STDIN_DEADLOCK_TIMEOUT, out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end["result"]["stopReason"], STOP_END_TURN);
+        assert!(fixture.input_rx.is_empty());
     }
 
     /// The watch is due the moment it runs, and the teardown yields after the
@@ -3746,19 +3994,7 @@ mod tests {
         let sid = install(&mut srv, fixture_session().state);
         // Lets the fixture's finished pump settle, so the close awaits nothing.
         tokio::task::yield_now().await;
-        let mcp = McpHandle::clone(&test_support::stub_session(&[]));
-        let unseen = mcp.reader().load().generation.wrapping_add(1);
-        let watch = watch_prompt_commands(
-            mcp,
-            unseen,
-            Arc::default(),
-            sid.clone(),
-            srv.out_tx.downgrade(),
-        );
-        srv.sessions
-            .get_mut(&sid)
-            .expect(SESSION_INSTALLED)
-            .commands_watch = Some(AbortOnDropHandle::new(watch));
+        advertise_commands(&mut srv, &sid);
 
         close_by_request(&mut srv, &sid).await;
         finish_teardowns(&mut srv).await;

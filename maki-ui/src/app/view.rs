@@ -299,7 +299,7 @@ impl App {
                 panel_hint,
             );
             self.command_palette
-                .view(frame, layout.input_area, &self.input_box.buffer);
+                .view(frame, layout.input_area, &self.input_box.buffer, caret);
             return (caret, None);
         }
         (None, None)

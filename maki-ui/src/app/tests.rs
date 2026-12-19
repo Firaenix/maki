@@ -5457,6 +5457,48 @@ fn typed_slash_command_executes() {
     assert!(app.help_modal.is_open());
 }
 
+#[test]
+fn inline_slash_runs_the_selected_command_without_sending_the_draft() {
+    let mut app = test_app();
+    type_text(&mut app, "draft λ /hlp");
+    assert!(palette_open(&mut app));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(actions.is_empty());
+    assert!(app.help_modal.is_open());
+    assert_eq!(app.input_box.buffer.value(), "draft λ ");
+    assert!(!palette_open(&mut app));
+}
+
+#[test]
+fn inline_slash_checks_writers_before_editing_the_draft() {
+    let mut app = test_app();
+    let draft = format!("draft {YOLO}");
+    write_as(&mut app, &draft, named(sender()));
+    assert_eq!(
+        press_enter(&mut app),
+        Err(written(WRITER, WRITTEN_COMMAND, &user_only(YOLO)))
+    );
+    assert_eq!(app.input_box.buffer.value(), draft);
+}
+
+#[test]
+fn inline_tab_completes_only_the_mention_and_is_undoable() {
+    let mut app = test_app();
+    let draft = "first line\nλ /mo here";
+    app.input_box.set_input(draft);
+    app.input_box.buffer.set_cursor(1, 5);
+    assert!(palette_open(&mut app));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.input_box.buffer.value(), "first line\nλ /model here");
+    assert_eq!(
+        app.input_box.buffer.cursor_byte(),
+        "first line\nλ /model ".len()
+    );
+    assert!(!palette_open(&mut app));
+    assert!(app.input_box.undo());
+    assert_eq!(app.input_box.buffer.value(), draft);
+}
+
 const LUA_COMMAND_RAN: &str = "lua command with args must reach the plugin";
 const LUA_COMMAND_NOT_SENT: &str = "lua command with args must not reach the model";
 

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::path::PathBuf;
@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
+use maki_agent::command::CommandOutput;
 use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
+use serde_json::Value as JsonValue;
 use strum::{EnumString, VariantNames};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::api::ui::marks::Mark;
 use crate::api::ui::status_bar::StatusBarLayout;
@@ -57,41 +59,53 @@ pub struct LuaCommandSnapshot {
 }
 
 #[derive(Clone)]
-pub struct LuaCommandReader(Arc<ArcSwap<LuaCommandSnapshot>>);
+pub struct LuaCommandReader {
+    store: Arc<ArcSwap<LuaCommandSnapshot>>,
+    changes: watch::Receiver<()>,
+}
 
 impl LuaCommandReader {
     pub fn empty() -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(
-            LuaCommandSnapshot::default(),
-        )))
+        LuaCommandWriter::new().1
     }
 
     pub fn from_commands(commands: Vec<LuaCommandInfo>) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(LuaCommandSnapshot {
-            commands,
-            generation: 1,
-        })))
+        let (writer, reader) = LuaCommandWriter::new();
+        writer.publish(commands);
+        reader
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<LuaCommandSnapshot>> {
-        self.0.load()
+        self.store.load()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        let mut receiver = self.changes.clone();
+        receiver.mark_unchanged();
+        receiver
     }
 }
 
 pub(crate) struct LuaCommandWriter {
     store: Arc<ArcSwap<LuaCommandSnapshot>>,
+    changes: watch::Sender<()>,
     generation: AtomicU64,
 }
 
 impl LuaCommandWriter {
     pub fn new() -> (Self, LuaCommandReader) {
-        let inner = Arc::new(ArcSwap::from_pointee(LuaCommandSnapshot::default()));
+        let store = Arc::new(ArcSwap::from_pointee(LuaCommandSnapshot::default()));
+        let (changes, receiver) = watch::channel(());
         (
             Self {
-                store: Arc::clone(&inner),
+                store: Arc::clone(&store),
+                changes,
                 generation: AtomicU64::new(0),
             },
-            LuaCommandReader(inner),
+            LuaCommandReader {
+                store,
+                changes: receiver,
+            },
         )
     }
 
@@ -101,6 +115,7 @@ impl LuaCommandWriter {
             commands,
             generation,
         }));
+        self.changes.send_replace(());
     }
 }
 
@@ -955,6 +970,75 @@ thread_local! {
     static PLUGIN_LOADING: Cell<bool> = const { Cell::new(false) };
 }
 
+tokio::task_local! {
+    static HEADLESS_COMMAND: HeadlessCommand;
+}
+
+struct HeadlessCommand {
+    session: MakiId,
+    output: RefCell<CommandOutput>,
+}
+
+pub(crate) fn command_session() -> Option<MakiId> {
+    HEADLESS_COMMAND.try_with(|command| command.session).ok()
+}
+
+pub(crate) async fn run_headless(
+    session: MakiId,
+    run: impl Future<Output = LuaResult<()>>,
+) -> Result<CommandOutput, String> {
+    let command = HeadlessCommand {
+        session,
+        output: RefCell::default(),
+    };
+    HEADLESS_COMMAND
+        .scope(command, async {
+            run.await.map_err(|err| err.to_string())?;
+            Ok(HEADLESS_COMMAND.with(|command| command.output.take()))
+        })
+        .await
+}
+
+impl HeadlessCommand {
+    fn accept(&self, action: UiAction) -> Result<(), &'static str> {
+        let mut output = self.output.borrow_mut();
+        match action {
+            UiAction::Session {
+                req: SessionRequest::Prompt { id, text },
+                reply_tx,
+            } => {
+                let reply = if id.is_some_and(|id| id != self.session.to_string()) {
+                    Err("a command can only prompt its own session".into())
+                } else if text.trim().is_empty() {
+                    Err("text must not be blank".into())
+                } else if output.prompt.is_some() {
+                    Err("this command has already submitted a prompt".into())
+                } else {
+                    output.prompt = Some(text);
+                    Ok(JsonValue::from("started"))
+                };
+                let _ = reply_tx.send(reply);
+            }
+            UiAction::Flash(message) => output.messages.push(message),
+            UiAction::OpenWin {
+                buf, config, focus, ..
+            } => {
+                let body = buf.take().text();
+                let title = config.title.trim();
+                if focus {
+                    output.messages.push(format!(
+                        "{title}\n```\n{body}\n```\nRead-only here. Use the Maki terminal to interact."
+                    ));
+                } else {
+                    output.messages.push(body);
+                }
+            }
+            _ => return Err(NO_UI_ERR),
+        }
+        Ok(())
+    }
+}
+
 /// Hand an action to the UI event loop. A closed channel and a missing sender
 /// mean the same thing: nobody is there to run it. The loop closes the
 /// channel once it stops draining, before its teardown runs `SessionEnd`.
@@ -962,7 +1046,12 @@ pub(crate) fn ui_send(
     tx: Option<&UnboundedSender<UiAction>>,
     action: UiAction,
 ) -> Result<(), &'static str> {
-    tx.ok_or(NO_UI_ERR)?.send(action).map_err(|_| NO_UI_ERR)
+    match tx {
+        Some(tx) => tx.send(action).map_err(|_| NO_UI_ERR),
+        None => HEADLESS_COMMAND
+            .try_with(|command| command.accept(action))
+            .unwrap_or(Err(NO_UI_ERR)),
+    }
 }
 
 /// Whether an action sent now would reach an event loop, for a call that must

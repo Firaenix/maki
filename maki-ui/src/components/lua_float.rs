@@ -767,7 +767,7 @@ fn stacks(win: &FloatWindow) -> bool {
 /// A stack of these windows grows along the side reported, away from the
 /// caret, so the second window clears the first instead of landing back on the
 /// input box both were placed off.
-fn caret_rect(caret: Position, w: u16, h: u16, area: Rect) -> (Rect, bool) {
+pub(super) fn caret_rect(caret: Position, w: u16, h: u16, area: Rect) -> (Rect, bool) {
     let above = caret.y.saturating_sub(area.y);
     let below = (area.y + area.height).saturating_sub(caret.y + 1);
     let height = h.min(above.max(below));

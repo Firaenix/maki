@@ -4,17 +4,67 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use futures::future::BoxFuture;
 use maki_acp::ProjectStack;
+use maki_acp::commands::{CommandHost, HostCommand, LuaCommand};
+use maki_agent::command::CommandOutput;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, install_context_ceiling, load_env_files};
-use maki_lua::{InitFiles, Interaction, PluginHost};
+use maki_lua::{EventHandle, InitFiles, Interaction, LuaCommandReader, PluginHost};
 use maki_storage::StateDir;
+use maki_storage::id::MakiId;
+use maki_ui::BUILTIN_COMMANDS;
+use tokio::sync::watch;
 
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::provider_scripts;
 use crate::setup;
+
+struct Commands {
+    reader: LuaCommandReader,
+    events: EventHandle,
+}
+
+impl CommandHost for Commands {
+    fn commands(&self) -> Vec<HostCommand> {
+        let builtins = BUILTIN_COMMANDS
+            .iter()
+            .filter(|cmd| cmd.name != "/compact")
+            .map(|cmd| HostCommand {
+                name: cmd.name.into(),
+                description: format!("{} (Maki terminal only)", cmd.description).into(),
+                max_args: cmd.max_args,
+                plugin: None,
+            });
+        let snapshot = self.reader.load();
+        let lua = snapshot.commands.iter().map(|cmd| HostCommand {
+            name: Arc::clone(&cmd.name),
+            description: Arc::clone(&cmd.description),
+            max_args: cmd.max_args,
+            plugin: Some(Arc::clone(&cmd.plugin)),
+        });
+        builtins.chain(lua).collect()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.reader.subscribe()
+    }
+
+    fn run(
+        &self,
+        session: MakiId,
+        command: LuaCommand,
+    ) -> BoxFuture<'static, Result<CommandOutput, String>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            events
+                .run_headless_command(session, command.plugin, command.name, command.args)
+                .await
+        })
+    }
+}
 
 async fn load_stack(
     cli: &Cli,
@@ -114,6 +164,10 @@ pub async fn run(
             defaults: config.session_defaults,
             model_policy: Arc::new(config.provider.model_policy),
             plugin_rules: plugin_host.plugin_rules(),
+            command_host: Some(Arc::new(Commands {
+                reader: plugin_host.command_reader(),
+                events: event_handle.clone(),
+            })),
             trust_policy: Arc::new(config.trust),
             yolo: yolo || config.always_yolo,
             on_session_end: Some(Arc::new(move |id, reason| {

@@ -2,23 +2,54 @@
 //! send a pick back as plain prompt text, so the names here are exactly what
 //! the TUI palette accepts after the `/`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::iter;
+use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, SessionUpdate,
     UnstructuredCommandInput,
 };
+use futures::future::BoxFuture;
 use maki_agent::command::{
-    COMMAND_PREFIX, COMPACT_DESCRIPTION, COMPACT_NAME, CustomCommand, PromptCommand,
+    COMMAND_PREFIX, COMPACT_DESCRIPTION, COMPACT_NAME, CommandOutput, CustomCommand, PromptCommand,
+    skill_slash_names,
 };
 use maki_agent::{McpPromptInfo, McpPromptRef, McpSkillInfo};
+use maki_storage::id::MakiId;
+use tokio::sync::watch;
 
 const COMPACT_HINT: &str = "optional guidance";
 const CUSTOM_ARGS_HINT: &str = "arguments";
 
+pub struct HostCommand {
+    pub name: Arc<str>,
+    pub description: Arc<str>,
+    pub max_args: usize,
+    pub plugin: Option<Arc<str>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct LuaCommand {
+    pub plugin: Arc<str>,
+    pub name: Arc<str>,
+    pub args: String,
+}
+
+pub trait CommandHost: Send + Sync {
+    fn commands(&self) -> Vec<HostCommand>;
+    fn subscribe(&self) -> watch::Receiver<()>;
+    fn run(
+        &self,
+        session: MakiId,
+        command: LuaCommand,
+    ) -> BoxFuture<'static, Result<CommandOutput, String>>;
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
+    Lua(LuaCommand),
     Compact { instructions: Option<String> },
     Prompt { message: String },
     McpPrompt(McpPromptRef),
@@ -26,6 +57,7 @@ pub enum Invocation {
 
 enum Command<'a> {
     Compact,
+    Host(&'a HostCommand),
     Prompt(PromptCommand<'a>),
     Skill {
         name: String,
@@ -37,6 +69,7 @@ impl Command<'_> {
     fn is_named(&self, typed: &str) -> bool {
         match self {
             Self::Compact => COMPACT_NAME.eq_ignore_ascii_case(typed),
+            Self::Host(cmd) => cmd.name[1..].eq_ignore_ascii_case(typed),
             Self::Prompt(command) => command.is_named(typed),
             Self::Skill { name, .. } => name.eq_ignore_ascii_case(typed),
         }
@@ -45,6 +78,7 @@ impl Command<'_> {
     fn takes_args(&self) -> bool {
         match self {
             Self::Compact => true,
+            Self::Host(cmd) => cmd.max_args > 0,
             Self::Prompt(command) => command.takes_args(),
             Self::Skill { .. } => true,
         }
@@ -53,6 +87,7 @@ impl Command<'_> {
     fn description(&self) -> &str {
         match self {
             Self::Compact => COMPACT_DESCRIPTION,
+            Self::Host(cmd) => &cmd.description,
             Self::Prompt(command) => command.description(),
             Self::Skill { skill, .. } => &skill.description,
         }
@@ -67,7 +102,7 @@ impl Command<'_> {
                 .unwrap_or(CUSTOM_ARGS_HINT)
                 .to_owned(),
             Self::Prompt(PromptCommand::Mcp(prompt)) => mcp_hint(prompt),
-            Self::Skill { .. } => CUSTOM_ARGS_HINT.to_owned(),
+            Self::Host(_) | Self::Skill { .. } => CUSTOM_ARGS_HINT.to_owned(),
         }
     }
 }
@@ -76,6 +111,7 @@ impl fmt::Display for Command<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Compact => f.write_str(COMPACT_NAME),
+            Self::Host(cmd) => f.write_str(&cmd.name[1..]),
             Self::Prompt(command) => write!(f, "{command}"),
             Self::Skill { name, .. } => f.write_str(name),
         }
@@ -96,51 +132,32 @@ fn mcp_hint(prompt: &McpPromptInfo) -> String {
     hint
 }
 
-fn skill_commands<'a>(
-    custom: &'a [CustomCommand],
-    prompts: &'a [McpPromptInfo],
-    skills: &'a [McpSkillInfo],
-) -> Vec<Command<'a>> {
-    let mut taken: std::collections::HashSet<String> =
-        std::collections::HashSet::from([COMPACT_NAME.to_ascii_lowercase()]);
-    for (_, cmd) in PromptCommand::catalog(custom, prompts) {
-        taken.insert(cmd.to_string().to_ascii_lowercase());
-    }
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for s in skills {
-        *counts.entry(s.name.to_ascii_lowercase()).or_default() += 1;
-    }
-    let mut out = Vec::with_capacity(skills.len());
-    for skill in skills {
-        let short = skill.name.clone();
-        let qualified = format!("{}:{}", skill.server, skill.name);
-        let unique = counts
-            .get(&skill.name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0)
-            == 1;
-        let name = if unique && !taken.contains(&short.to_ascii_lowercase()) {
-            short
-        } else if !taken.contains(&qualified.to_ascii_lowercase()) {
-            qualified
-        } else {
-            continue;
-        };
-        taken.insert(name.to_ascii_lowercase());
-        out.push(Command::Skill { name, skill });
-    }
-    out
-}
-
 fn commands<'a>(
     custom: &'a [CustomCommand],
     prompts: &'a [McpPromptInfo],
     skills: &'a [McpSkillInfo],
-) -> Vec<Command<'a>> {
+    host: &'a [HostCommand],
+) -> impl Iterator<Item = Command<'a>> {
+    let hosted = host.iter().filter(|cmd| {
+        cmd.name.starts_with(COMMAND_PREFIX)
+            && cmd.name.len() > 1
+            && !cmd.name.contains(char::is_whitespace)
+    });
+    let reserved = iter::once("/compact").chain(hosted.clone().map(|cmd| cmd.name.as_ref()));
+    let names = skill_slash_names(custom, prompts, skills, reserved);
     iter::once(Command::Compact)
+        .chain(
+            hosted
+                .clone()
+                .filter(|cmd| cmd.plugin.is_none())
+                .map(Command::Host),
+        )
         .chain(PromptCommand::catalog(custom, prompts).map(|(_, command)| Command::Prompt(command)))
-        .chain(skill_commands(custom, prompts, skills))
-        .collect()
+        .chain(hosted.filter(|cmd| cmd.plugin.is_some()).map(Command::Host))
+        .chain(names.into_iter().map(|(i, name)| Command::Skill {
+            name: name[1..].to_owned(),
+            skill: &skills[i],
+        }))
 }
 
 /// The full list, since each update replaces whatever the client had. A name
@@ -150,14 +167,13 @@ pub fn available_commands(
     custom: &[CustomCommand],
     prompts: &[McpPromptInfo],
     skills: &[McpSkillInfo],
+    host: &[HostCommand],
 ) -> SessionUpdate {
-    let mut available: Vec<AvailableCommand> = Vec::new();
-    for command in commands(custom, prompts, skills) {
+    let mut available = Vec::new();
+    let mut seen = HashSet::new();
+    for command in commands(custom, prompts, skills, host) {
         let name = command.to_string();
-        if available
-            .iter()
-            .any(|known| known.name.eq_ignore_ascii_case(&name))
-        {
+        if !seen.insert(name.to_ascii_lowercase()) {
             continue;
         }
         let input = command.takes_args().then(|| {
@@ -188,6 +204,7 @@ pub fn parse(
     custom: &[CustomCommand],
     prompts: &[McpPromptInfo],
     skills: &[McpSkillInfo],
+    host: &[HostCommand],
 ) -> Result<Option<Invocation>, String> {
     let Some(line) = text.trim().strip_prefix(COMMAND_PREFIX) else {
         return Ok(None);
@@ -195,9 +212,8 @@ pub fn parse(
     let (name, args) = line
         .split_once(char::is_whitespace)
         .map_or((line, ""), |(name, args)| (name, args.trim()));
-    let Some(command) = commands(custom, prompts, skills)
-        .into_iter()
-        .find(|command| command.is_named(name))
+    let Some(command) =
+        commands(custom, prompts, skills, host).find(|command| command.is_named(name))
     else {
         return Ok(None);
     };
@@ -208,6 +224,19 @@ pub fn parse(
         Command::Compact => Invocation::Compact {
             instructions: (!args.is_empty()).then(|| args.to_owned()),
         },
+        Command::Host(cmd) => {
+            if args.split_whitespace().count() > cmd.max_args {
+                return Ok(None);
+            }
+            let Some(plugin) = &cmd.plugin else {
+                return Err(format!("{} needs the Maki terminal.", cmd.name));
+            };
+            Invocation::Lua(LuaCommand {
+                plugin: Arc::clone(plugin),
+                name: Arc::clone(&cmd.name),
+                args: args.to_owned(),
+            })
+        }
         Command::Prompt(PromptCommand::Custom(cmd)) => Invocation::Prompt {
             message: cmd.render(args),
         },
@@ -320,7 +349,7 @@ mod tests {
 
     fn advertised_in(custom: &[CustomCommand], prompts: &[McpPromptInfo]) -> Vec<AvailableCommand> {
         let SessionUpdate::AvailableCommandsUpdate(update) =
-            available_commands(custom, prompts, &[])
+            available_commands(custom, prompts, &[], &[])
         else {
             panic!("expected an available commands update");
         };
@@ -335,7 +364,7 @@ mod tests {
     }
 
     fn run(text: &str) -> Result<Option<Invocation>, String> {
-        parse(text, &sample_custom(), &sample_prompts(), &[])
+        parse(text, &sample_custom(), &sample_prompts(), &[], &[])
     }
 
     fn prompt_ref(qualified_name: &str, arguments: &[(&str, &str)]) -> McpPromptRef {
@@ -386,11 +415,81 @@ mod tests {
             .collect();
         assert_eq!(names, [COMPACT_NAME, USER_FIX]);
         assert_eq!(
-            parse(&format!("/{COLLIDING_PROMPT}"), &custom, &prompts, &[]),
+            parse(&format!("/{COLLIDING_PROMPT}"), &custom, &prompts, &[], &[]),
             Ok(Some(Invocation::Prompt {
                 message: FIX_CONTENT.into()
             }))
         );
+    }
+
+    #[test]
+    fn host_commands_reserve_skill_names_and_dispatch_exactly_as_listed() {
+        let plugin: Arc<str> = "shortcuts".into();
+        let command = |name: &str, plugin| HostCommand {
+            name: name.into(),
+            description: name.into(),
+            max_args: 1,
+            plugin,
+        };
+        let host = [
+            command("/Deploy", Some(plugin.clone())),
+            command("/theme", None),
+            command("/THEME", Some(plugin.clone())),
+            command("/compact", Some(plugin.clone())),
+            command("/project:review", Some(plugin.clone())),
+            command("/not typable", Some(plugin.clone())),
+        ];
+        let skills = [McpSkillInfo {
+            server: "hub".into(),
+            name: "deploy".into(),
+            description: "MCP skill".into(),
+            uri: "skill://hub/deploy/SKILL.md".into(),
+            files: vec![],
+            dynamic: false,
+        }];
+        let custom = sample_custom();
+        let SessionUpdate::AvailableCommandsUpdate(update) =
+            available_commands(&custom, &[], &skills, &host)
+        else {
+            panic!("expected available commands")
+        };
+        let names: Vec<_> = update
+            .available_commands
+            .iter()
+            .map(|cmd| cmd.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                COMPACT_NAME,
+                "theme",
+                PROJECT_REVIEW,
+                USER_FIX,
+                USER_NOTES,
+                USER_TODO,
+                "Deploy",
+                "hub:deploy"
+            ]
+        );
+        let run = |line| parse(line, &custom, &[], &skills, &host);
+        assert_eq!(
+            run("/deploy staging"),
+            Ok(Some(Invocation::Lua(LuaCommand {
+                plugin,
+                name: "/Deploy".into(),
+                args: "staging".into(),
+            })))
+        );
+        assert!(matches!(
+            run("/hub:deploy"),
+            Ok(Some(Invocation::McpPrompt(_)))
+        ));
+        assert_eq!(run("/deploy two words"), Ok(None));
+        assert!(run("/THEME").unwrap_err().contains("Maki terminal"));
+        assert!(matches!(
+            run("/project:review"),
+            Ok(Some(Invocation::Prompt { .. }))
+        ));
     }
 
     #[test]
@@ -413,7 +512,8 @@ mod tests {
                 dynamic: false,
             },
         ];
-        let SessionUpdate::AvailableCommandsUpdate(update) = available_commands(&[], &[], &skills)
+        let SessionUpdate::AvailableCommandsUpdate(update) =
+            available_commands(&[], &[], &skills, &[])
         else {
             panic!("expected available commands");
         };
@@ -424,14 +524,14 @@ mod tests {
             .collect();
         assert_eq!(names, [COMPACT_NAME, "deploy", "mcphub:compact"]);
         assert_eq!(
-            parse("/deploy staging", &[], &[], &skills),
+            parse("/deploy staging", &[], &[], &skills, &[]),
             Ok(Some(Invocation::McpPrompt(McpPromptRef::for_skill(
                 "mcphub".into(),
                 "skill://mcphub/1/deploy/SKILL.md".into(),
             ))))
         );
         assert_eq!(
-            parse("/mcphub:compact", &[], &[], &skills),
+            parse("/mcphub:compact", &[], &[], &skills, &[]),
             Ok(Some(Invocation::McpPrompt(McpPromptRef::for_skill(
                 "mcphub".into(),
                 "skill://mcphub/2/compact/SKILL.md".into(),

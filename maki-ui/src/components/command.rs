@@ -1,24 +1,36 @@
-use std::collections::HashSet;
 use std::mem;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand};
+use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand, skill_slash_names};
 use maki_agent::{McpPromptInfo, McpSkillInfo, McpSnapshotReader};
-use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
+use maki_lua::{
+    LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT, TextEdit,
+};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::components::input::{COMMAND_PREFIX, sent_text};
+use crate::components::list_picker::truncate_label;
+use crate::components::lua_float::caret_rect;
+use crate::components::modal::BORDER;
+use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::{CHEVRON, hint_footer};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
 const TICK_TIMEOUT_MS: u64 = 10;
+const TITLE: &str = " Commands ";
+const MAX_ROWS: usize = 8;
+const MAX_WIDTH: u16 = 76;
+const GAP: usize = 2;
 pub(crate) const USER_ONLY_SUFFIX: &str = " can only be run by you";
 const STARTS_TURNS: PluginAccess = PluginAccess::Needs(&[Permission::Agent]);
 /// A prompt starts a turn and adds to the transcript, like `maki.session.prompt`.
@@ -240,6 +252,7 @@ pub enum CommandAction {
     Consumed,
     Execute(ParsedCommand),
     Complete(String),
+    Inline(TextEdit, Option<ParsedCommand>),
     Passthrough,
 }
 
@@ -259,6 +272,7 @@ struct CommandItem {
 }
 
 struct Match {
+    name: String,
     command_type: CommandType,
     indices: Vec<u32>,
 }
@@ -270,7 +284,8 @@ struct Match {
 pub struct CommandPalette {
     /// `Esc` closes the list but leaves this alone, so the palette stays shut
     /// until the text changes.
-    synced_version: Option<u64>,
+    synced: Option<(u64, Option<usize>)>,
+    inline: Option<Range<usize>>,
     selected: usize,
     scroll_offset: usize,
     filtered: Vec<Match>,
@@ -286,6 +301,15 @@ pub struct CommandPalette {
     matcher: Matcher,
     current_arg_count: usize,
     current_bang: bool,
+}
+
+fn inline_edit(input: &TextBuffer, range: Range<usize>, text: String) -> TextEdit {
+    let stop = range.end + usize::from(input.value()[range.end..].starts_with(' '));
+    TextEdit {
+        start: range.start,
+        stop,
+        text,
+    }
 }
 
 impl CommandPalette {
@@ -305,7 +329,8 @@ impl CommandPalette {
 
         let nucleo = Self::build_nucleo(&custom_commands, &prompts, &skills, &lua_commands);
         Self {
-            synced_version: None,
+            synced: None,
+            inline: None,
             selected: 0,
             scroll_offset: 0,
             filtered: Vec::new(),
@@ -330,41 +355,11 @@ impl CommandPalette {
         mcp_skills: &[McpSkillInfo],
         lua_commands: &[LuaCommandInfo],
     ) -> Vec<(usize, String)> {
-        let mut taken: HashSet<String> = BUILTIN_COMMANDS
+        let reserved = BUILTIN_COMMANDS
             .iter()
-            .map(|c| c.name.to_ascii_lowercase())
-            .collect();
-        for (_, cmd) in PromptCommand::catalog(custom_commands, mcp_prompts) {
-            taken.insert(cmd.slash_name().to_ascii_lowercase());
-        }
-        for cmd in lua_commands {
-            taken.insert(cmd.name.to_ascii_lowercase());
-        }
-        let mut name_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for s in mcp_skills {
-            *name_counts.entry(s.name.to_ascii_lowercase()).or_default() += 1;
-        }
-        let mut out = Vec::with_capacity(mcp_skills.len());
-        for (i, s) in mcp_skills.iter().enumerate() {
-            let short = format!("/{}", s.name);
-            let qualified = format!("/{}:{}", s.server, s.name);
-            let unique_name = name_counts
-                .get(&s.name.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                == 1;
-            let candidate = if unique_name && !taken.contains(&short.to_ascii_lowercase()) {
-                short
-            } else if !taken.contains(&qualified.to_ascii_lowercase()) {
-                qualified
-            } else {
-                continue;
-            };
-            taken.insert(candidate.to_ascii_lowercase());
-            out.push((i, candidate));
-        }
-        out
+            .map(|cmd| cmd.name)
+            .chain(lua_commands.iter().map(|cmd| cmd.name.as_ref()));
+        skill_slash_names(custom_commands, mcp_prompts, mcp_skills, reserved)
     }
 
     fn items<'a>(
@@ -442,25 +437,32 @@ impl CommandPalette {
                 self.close();
                 CommandAction::Consumed
             }
-            KeyCode::Enter => match self.confirm(input.value()) {
-                Some(cmd) => {
-                    self.close();
-                    CommandAction::Execute(cmd)
+            KeyCode::Enter => {
+                let Some(cmd) = self.confirm(input.value()) else {
+                    return CommandAction::Consumed;
+                };
+                self.close();
+                match self.inline.clone() {
+                    Some(range) => {
+                        CommandAction::Inline(inline_edit(input, range, String::new()), Some(cmd))
+                    }
+                    None => CommandAction::Execute(cmd),
                 }
-                None => CommandAction::Consumed,
-            },
+            }
             KeyCode::Tab => {
-                if let Some(item) = self.filtered.get(self.selected) {
-                    let mut text = self.item_name(item);
-                    if self.current_bang {
-                        text.push('!');
-                    }
-                    if self.item_has_args(item) {
-                        text.push(' ');
-                    }
-                    CommandAction::Complete(text)
-                } else {
-                    CommandAction::Consumed
+                let Some(item) = self.filtered.get(self.selected) else {
+                    return CommandAction::Consumed;
+                };
+                let mut text = item.name.clone();
+                if self.current_bang {
+                    text.push('!');
+                }
+                if self.inline.is_some() || self.item_has_args(item) {
+                    text.push(' ');
+                }
+                match self.inline.clone() {
+                    Some(range) => CommandAction::Inline(inline_edit(input, range, text), None),
+                    None => CommandAction::Complete(text),
                 }
             }
             _ => CommandAction::Passthrough,
@@ -472,7 +474,7 @@ impl CommandPalette {
         if !self.is_active(input) {
             return None;
         }
-        self.filtered.get(self.selected).map(|m| self.item_name(m))
+        self.filtered.get(self.selected).map(|m| m.name.clone())
     }
 
     pub fn is_active(&mut self, input: &TextBuffer) -> bool {
@@ -493,14 +495,29 @@ impl CommandPalette {
         self.selected = self.filtered.len();
     }
 
-    /// The box keeps one buffer for life and its version only climbs, so a
-    /// version we have seen means text we already matched.
     fn follow(&mut self, input: &TextBuffer) {
-        let version = Some(input.version());
-        if self.synced_version != version {
-            self.synced_version = version;
-            self.sync(input.value());
+        let value = input.value();
+        let leading = value.trim_start().starts_with(COMMAND_PREFIX);
+        let cursor = (!leading && input.selection().is_none()).then(|| input.cursor_byte());
+        let position = (input.version(), cursor);
+        if self.synced == Some(position) {
+            return;
         }
+        self.synced = Some(position);
+        let inline = cursor.and_then(|end| {
+            let (_, word) = value[..end].rsplit_once(char::is_whitespace)?;
+            let query = word.strip_prefix(COMMAND_PREFIX)?;
+            if value.trim_start().starts_with('!') || query.contains(COMMAND_PREFIX) {
+                return None;
+            }
+            Some(end - word.len()..end)
+        });
+        if self.inline.as_ref().map(|r| r.start) != inline.as_ref().map(|r| r.start) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+        self.inline = inline;
+        self.sync(self.inline.clone().map_or(value, |range| &value[range]));
     }
 
     fn sync(&mut self, input: &str) {
@@ -551,7 +568,7 @@ impl CommandPalette {
         match self
             .filtered
             .iter()
-            .position(|item| self.item_name(item).eq_ignore_ascii_case(&typed))
+            .position(|item| item.name.eq_ignore_ascii_case(&typed))
         {
             // A full name beats any fuzzy neighbor, so `/model` cannot run
             // `/models`.
@@ -613,6 +630,7 @@ impl CommandPalette {
             };
 
             self.filtered.push(Match {
+                name: cmd_item.name.clone(),
                 command_type: cmd_item.command_type.clone(),
                 indices,
             });
@@ -623,6 +641,7 @@ impl CommandPalette {
 
     pub fn close(&mut self) {
         self.filtered.clear();
+        self.selected = 0;
         self.scroll_offset = 0;
         self.current_arg_count = 0;
         self.current_bang = false;
@@ -663,16 +682,6 @@ impl CommandPalette {
         };
     }
 
-    fn item_name(&self, m: &Match) -> String {
-        match m.command_type {
-            CommandType::Builtin(cmd) => cmd.name.to_string(),
-            CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).slash_name(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).slash_name(),
-            CommandType::McpSkill(i) => self.skill_slash_name_for(i),
-            CommandType::Lua(i) => self.lua_commands[i].name.to_string(),
-        }
-    }
-
     fn item_has_args(&self, m: &Match) -> bool {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
@@ -695,8 +704,9 @@ impl CommandPalette {
 
     fn confirm(&self, input: &str) -> Option<ParsedCommand> {
         let item = self.filtered.get(self.selected)?;
-        let name = self.item_name(item);
-        let args = sent_text(input)
+        let name = item.name.clone();
+        let command = self.inline.clone().map_or(input, |range| &input[range]);
+        let args = sent_text(command)
             .strip_prefix('/')
             .and_then(|s| s.split_once(char::is_whitespace))
             .map(|(_, a)| a.trim())
@@ -761,23 +771,6 @@ impl CommandPalette {
         self.mcp_prompts.iter().find(|p| p.display_name == name)
     }
 
-    fn skill_slash_name_for(&self, index: usize) -> String {
-        Self::skill_slash_names(
-            &self.custom,
-            &self.mcp_prompts,
-            &self.mcp_skills,
-            &self.lua_commands,
-        )
-        .into_iter()
-        .find_map(|(i, name)| (i == index).then_some(name))
-        .unwrap_or_else(|| {
-            format!(
-                "/{}:{}",
-                self.mcp_skills[index].server, self.mcp_skills[index].name
-            )
-        })
-    }
-
     pub fn find_mcp_skill(&self, slash_name: &str) -> Option<&McpSkillInfo> {
         Self::skill_slash_names(
             &self.custom,
@@ -803,86 +796,122 @@ impl CommandPalette {
         frame: &mut Frame,
         input_area: Rect,
         input: &TextBuffer,
+        caret: Option<Position>,
     ) -> Option<Rect> {
+        if self.is_open()
+            && (self.mcp_reader.load().generation != self.mcp_generation
+                || self.lua_reader.load().generation != self.lua_generation)
+        {
+            self.synced = None;
+        }
         self.follow(input);
-        self.render(frame, input_area)
+        let caret = caret.unwrap_or_else(|| Position::new(input_area.x, input_area.y));
+        let area = Rect {
+            x: input_area.x,
+            width: input_area.width,
+            ..frame.area()
+        };
+        self.render(frame, area, caret)
     }
 
-    fn render(&mut self, frame: &mut Frame, input_area: Rect) -> Option<Rect> {
-        if !self.is_open() {
+    fn render(&mut self, frame: &mut Frame, area: Rect, caret: Position) -> Option<Rect> {
+        if !self.is_open() || area.is_empty() {
             return None;
         }
-
-        let popup_height = (self.filtered.len() as u16).min(input_area.y);
-        if popup_height == 0 {
+        let inline = self.inline.is_some();
+        let footer = hint_footer(&[
+            ("↑/↓", "move"),
+            ("Enter", "run"),
+            ("Tab", if inline { "insert" } else { "complete" }),
+            ("Esc", "close"),
+        ]);
+        let count = self.filtered.len();
+        let height = count.min(MAX_ROWS) as u16 + BORDER;
+        let natural_width = self
+            .filtered
+            .iter()
+            .take(MAX_ROWS)
+            .map(|m| CHEVRON.width() + m.name.width() + GAP + self.item_description(m).width() + 1)
+            .max()
+            .unwrap_or(0);
+        let width = (natural_width.max(footer.width()) + usize::from(BORDER))
+            .min(usize::from(MAX_WIDTH.min(area.width))) as u16;
+        let (popup, _) = caret_rect(caret, width, height, area);
+        if popup.is_empty() {
             return None;
         }
-        self.ensure_visible(popup_height as usize);
-        let start = self.scroll_offset;
-        let filtered = &self.filtered;
-        let end = (start + popup_height as usize).min(filtered.len());
-
-        const GAP: usize = 2;
-        let max_name = filtered
-            .iter()
-            .map(|item| self.item_name(item).len())
-            .max()
-            .unwrap_or(0);
-        let max_desc = filtered
-            .iter()
-            .map(|item| self.item_description(item).len())
-            .max()
-            .unwrap_or(0);
-        const PAD: usize = 1;
-        let popup_width = (PAD + max_name + GAP + max_desc + PAD) as u16;
-
-        let popup = Rect {
-            x: input_area.x,
-            y: input_area.y.saturating_sub(popup_height),
-            width: popup_width.min(input_area.width),
-            height: popup_height,
-        };
-
         let t = theme::current();
-        let lines: Vec<Line> = filtered[start..end]
+        let mut block = Block::new().style(t.command_panel);
+        if popup.height > BORDER && popup.width > BORDER + 2 {
+            block = block
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(t.command_border);
+            let inner_width = usize::from(popup.width - BORDER);
+            let position = format!(" {}/{} ", self.selected + 1, count);
+            if TITLE.width() + position.width() <= inner_width {
+                block = block
+                    .title(Span::styled(TITLE, t.command_title))
+                    .title_top(Line::styled(position, t.command_title).right_aligned());
+            }
+            if footer.width() <= inner_width {
+                block = block.title_bottom(footer);
+            }
+        }
+        let inner = block.inner(popup);
+        let visible = usize::from(inner.height).min(count);
+        self.ensure_visible(visible);
+        let rows = &self.filtered[self.scroll_offset..self.scroll_offset + visible];
+        let width = usize::from(inner.width);
+        let prefix = if width > CHEVRON.width() {
+            CHEVRON.width()
+        } else {
+            0
+        };
+        let available = width - prefix;
+        let names = rows.iter().map(|m| m.name.width()).max().unwrap_or(0);
+        let desc_width = available.saturating_sub(names + GAP + 1);
+        let lines = rows
             .iter()
             .enumerate()
-            .map(|(row, m)| {
-                let i = start + row;
-                let name = self.item_name(m);
-                let desc = self.item_description(m);
-                let selected = i == self.selected;
-                let name_pad = max_name - name.len() + GAP;
-
-                if selected {
-                    let s = t.item_selected;
-                    let highlighted_name =
-                        highlighted_spans(&name, &m.indices, s, t.item_match_selected);
-                    let mut spans = vec![Span::styled(" ".repeat(PAD), s)];
-                    spans.extend(highlighted_name);
-                    spans.push(Span::styled(" ".repeat(name_pad), s));
-                    spans.push(Span::styled(desc, s));
-                    spans.push(Span::styled(" ".repeat(PAD), s));
-                    Line::from(spans)
+            .map(|(i, m)| {
+                let selected = self.scroll_offset + i == self.selected;
+                let (base, highlight) = if selected {
+                    (t.command_selected, t.command_match_selected)
                 } else {
-                    let highlighted_name =
-                        highlighted_spans(&name, &m.indices, t.item, t.item_match);
-                    let mut spans = vec![Span::raw(" ".repeat(PAD))];
-                    spans.extend(highlighted_name);
-                    spans.push(Span::raw(" ".repeat(name_pad)));
-                    spans.push(Span::styled(desc, t.item_desc));
-                    spans.push(Span::raw(" ".repeat(PAD)));
-                    Line::from(spans)
+                    (t.command_item, t.command_match)
+                };
+                let mut spans = Vec::new();
+                if prefix > 0 {
+                    spans.push(Span::raw(if selected {
+                        CHEVRON.to_owned()
+                    } else {
+                        " ".repeat(prefix)
+                    }));
                 }
+                let name = truncate_label(&m.name, available);
+                spans.extend(highlighted_spans(&name, &m.indices, base, highlight));
+                if desc_width > 0 {
+                    let desc = self
+                        .item_description(m)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    spans.push(Span::raw(" ".repeat(names - name.width() + GAP)));
+                    spans.push(Span::styled(
+                        truncate_label(&desc, desc_width),
+                        if selected { base } else { t.command_desc },
+                    ));
+                }
+                Line::from(spans).style(base)
             })
-            .collect();
-
+            .collect::<Vec<_>>();
         frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(lines).style(Style::new().bg(t.background)),
-            popup,
-        );
-
+        frame.render_widget(block, popup);
+        frame.render_widget(Paragraph::new(lines), inner);
+        if visible < count {
+            render_vertical_scrollbar(frame, inner, count as u32, self.scroll_offset as u32);
+        }
         Some(popup)
     }
 }
@@ -1050,7 +1079,7 @@ mod tests {
     fn sync_filters_on_first_word_only() {
         let p = synced("/cd ~/foo");
         assert!(p.is_open());
-        let name = p.item_name(&p.filtered[0]);
+        let name = p.filtered[0].name.as_str();
         assert_eq!(name, "/cd");
     }
 
@@ -1288,7 +1317,7 @@ mod tests {
         let matched = p
             .filtered
             .iter()
-            .find(|m| p.item_name(m) == expected_cmd)
+            .find(|m| m.name == expected_cmd)
             .unwrap_or_else(|| panic!("Should find {} for input {}", expected_cmd, input));
         // Should have some highlight indices
         assert!(
@@ -1372,7 +1401,7 @@ mod tests {
         let found = p
             .filtered
             .iter()
-            .any(|f| matches!(f.command_type, CommandType::Lua(_)) && p.item_name(f) == "/memory");
+            .any(|f| matches!(f.command_type, CommandType::Lua(_)) && f.name == "/memory");
         assert!(found);
     }
 
@@ -1416,13 +1445,8 @@ mod tests {
 
         palette.sync("/model");
 
-        assert_eq!(palette.item_name(&palette.filtered[0]), "/model");
-        assert!(
-            palette
-                .filtered
-                .iter()
-                .any(|item| palette.item_name(item) == "/models")
-        );
+        assert_eq!(palette.filtered[0].name, "/model");
+        assert!(palette.filtered.iter().any(|item| item.name == "/models"));
         palette.move_down();
         assert_eq!(palette.confirm("/model").unwrap().name, "/models");
     }
@@ -1483,6 +1507,33 @@ mod tests {
         assert!(p.find_lua_command("/new1").is_some());
     }
 
+    #[test_case("/" ; "leading")]
+    #[test_case("draft /" ; "inline")]
+    fn open_popup_picks_up_deferred_commands_without_reopening_after_escape(draft: &str) {
+        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+        let mut palette = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
+        let mut input = TextBuffer::new(draft.into());
+        input.move_to_end();
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut draw = |palette: &mut CommandPalette| {
+            terminal
+                .draw(|frame| {
+                    palette.view(frame, frame.area(), &input, Some(Position::new(7, 19)));
+                })
+                .unwrap();
+        };
+        draw(&mut palette);
+        assert!(palette.is_open());
+        assert!(palette.find_lua_command("/deploy").is_none());
+        writer.publish(sample_lua_commands().load().commands.clone());
+        draw(&mut palette);
+        assert!(palette.filtered.iter().any(|item| item.name == "/deploy"));
+        palette.handle_key(key(KeyCode::Esc), &input);
+        writer.publish(Vec::new());
+        draw(&mut palette);
+        assert!(!palette.is_open());
+    }
+
     #[test]
     fn reads_follow_the_buffer_and_esc_holds_until_it_changes() {
         let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
@@ -1496,6 +1547,45 @@ mod tests {
         assert!(p.is_active(&input));
 
         input.set_value("hello");
+        assert!(!p.is_active(&input));
+    }
+
+    #[test_case("path/to/help")]
+    #[test_case("see https://example.org/help")]
+    #[test_case("read /usr/bin")]
+    #[test_case("read //help")]
+    #[test_case("!echo /help")]
+    #[test_case("see /help ")]
+    fn inline_palette_ignores_non_commands(draft: &str) {
+        let mut p = synced("/");
+        let mut input = TextBuffer::new(draft.into());
+        input.move_to_end();
+        assert!(!p.is_active(&input));
+    }
+
+    #[test]
+    fn inline_palette_follows_the_caret_and_offers_the_same_catalogue() {
+        let mut p = CommandPalette::new(sample_custom(), sample_prompts(), sample_lua_commands());
+        let mut input = TextBuffer::new("/".into());
+        assert!(p.is_active(&input));
+        let names = |p: &CommandPalette| {
+            p.filtered
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let leading = names(&p);
+        input.set_value("λ /memory and /");
+        input.move_to_end();
+        assert!(p.is_active(&input));
+        assert_eq!(names(&p), leading);
+        input.set_cursor(0, 9);
+        assert_eq!(p.enter_target(&input).as_deref(), Some("/memory"));
+        p.handle_key(key(KeyCode::Esc), &input);
+        assert!(!p.is_active(&input));
+        input.move_to_end();
+        assert!(p.is_active(&input));
+        input.move_left();
         assert!(!p.is_active(&input));
     }
 
@@ -1516,10 +1606,10 @@ mod tests {
 
     fn render_rows(p: &mut CommandPalette, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let input_area = Rect::new(0, height - 1, width, 1);
+        let caret = Position::new(0, height - 1);
         terminal
             .draw(|frame| {
-                p.render(frame, input_area);
+                p.render(frame, frame.area(), caret);
             })
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
@@ -1535,12 +1625,49 @@ mod tests {
     }
 
     #[test]
+    fn popup_follows_the_caret_and_bounds_a_long_catalogue() {
+        let mut p = synced_with_custom("/", many_custom(100));
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let caret = Position::new(37, 35);
+        let mut rect = Rect::default();
+        terminal
+            .draw(|frame| {
+                rect = p.render(frame, frame.area(), caret).unwrap();
+            })
+            .unwrap();
+        assert_eq!(rect.x, caret.x);
+        assert_eq!(rect.bottom(), caret.y);
+        assert_eq!(rect.height, MAX_ROWS as u16 + BORDER);
+        assert!(rect.width <= MAX_WIDTH);
+        let text = render_rows(&mut p, 160, 40);
+        assert!(text.contains(TITLE));
+        assert!(text.contains("Enter run"));
+        assert!(text.contains("Tab complete"));
+    }
+
+    #[test_case(1, 2)]
+    #[test_case(4, 3)]
+    #[test_case(28, 6)]
+    fn popup_stays_on_screen_at_the_right_edge(width: u16, height: u16) {
+        let mut p = synced("/help");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let caret = Position::new(width - 1, height - 1);
+                let rect = p.render(frame, frame.area(), caret).unwrap();
+                assert_eq!(rect.right(), width);
+                assert_eq!(rect.bottom(), caret.y);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn view_scrolls_to_keep_the_selection_on_screen() {
         let mut p = synced_with_custom("/", many_custom(30));
         let last = p.filtered.len() - 1;
         p.selected = last;
-        let last_name = p.item_name(&p.filtered[last]).to_string();
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let last_name = p.filtered[last].name.clone();
+        let first_name = p.filtered[0].name.clone();
 
         let text = render_rows(&mut p, 60, 10);
         assert!(
@@ -1564,7 +1691,7 @@ mod tests {
     fn view_keeps_the_window_when_selection_is_already_visible() {
         let mut p = synced_with_custom("/", many_custom(30));
         p.selected = 5;
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let first_name = p.filtered[0].name.clone();
         let text = render_rows(&mut p, 60, 10);
         assert!(
             text.contains(&first_name),
@@ -1579,7 +1706,8 @@ mod tests {
         render_rows(&mut p, 60, 10);
 
         p.sync("/cmd0");
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let first_visible = p.filtered.len().saturating_sub(MAX_ROWS);
+        let first_name = p.filtered[first_visible].name.clone();
         let text = render_rows(&mut p, 60, 20);
         assert!(
             text.contains(&first_name),
