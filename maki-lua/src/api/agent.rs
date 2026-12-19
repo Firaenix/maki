@@ -21,9 +21,10 @@ use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     Activity, Agent, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams, AgentSeed,
     CallScope, Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
-    EventStreamGuard, History, InputSource, McpSession, RunContext, RunContextBuilder, RunLedger,
-    RunTotals, SessionControl, SessionEvents, SessionMailbox, SessionStub, SubagentInfo, TaskHome,
-    ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
+    EventStreamGuard, History, HistorySnapshot, InputSource, McpHandle, McpSession, RunContext,
+    RunContextBuilder, RunLedger, RunTotals, SessionControl, SessionEvents, SessionMailbox,
+    SessionStub, SubagentInfo, TaskHome, ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream,
+    run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use maki_providers::model::ModelTier;
@@ -37,8 +38,8 @@ use maki_storage::id::MakiId;
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
 use mlua::{
-    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserDataRef,
-    Value as LuaValue,
+    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserData,
+    UserDataRef, Value as LuaValue,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -274,8 +275,11 @@ fn parse_scope(scope: Option<String>, task: u64) -> LuaResult<Option<u64>> {
 /// from then on the parent's next run would drop its events as stale, so they
 /// go to the chat it moved to. One a plugin opened by chat session id reports
 /// to the chat's tab, which shows it as a task owned by that plugin. Headless
-/// there is no tab, so `ui` is `None` and only the registry keeps the cost
-/// for `maki.agent.list()`.
+/// there is no tab, so `ui` is `None`. A moved ctx session then reports to
+/// `host`, the stream of the chat it moved to, as a foreground one does, so a
+/// headless driver (ACP, SDK, `-p`) sees and controls it. A plugin session
+/// has no such stream, and only the registry keeps its cost for
+/// `maki.agent.list()`.
 #[derive(Clone)]
 enum Upstream {
     Parent {
@@ -286,6 +290,7 @@ enum Upstream {
         session: MakiId,
         plugin: Arc<str>,
         ui: Option<UnboundedSender<UiAction>>,
+        host: Option<EventSender>,
         registry: BackgroundTasks,
         id: String,
     },
@@ -384,7 +389,43 @@ impl Upstream {
                     envelope: Box::new(envelope),
                 });
             }
-            Self::Chat { ui: None, .. } => {}
+            Self::Chat {
+                ui: None,
+                host: Some(host),
+                ..
+            } => {
+                // What a parent would drop too: it learns of the end from
+                // the session's history, and a `StreamClosed` would end its
+                // own stream.
+                if !matches!(
+                    envelope.event,
+                    AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
+                ) {
+                    let _ = host.send_envelope(envelope);
+                }
+            }
+            Self::Chat {
+                ui: None,
+                host: None,
+                ..
+            } => {}
+        }
+    }
+
+    /// Nobody can answer an ask sent here: no tab, and no host stream that
+    /// carries the answer back.
+    fn unattended(&self, event: &AgentEvent, info: Option<&SubagentInfo>) -> bool {
+        match self {
+            Self::Chat {
+                ui: None,
+                host: Some(_),
+                ..
+            } => {
+                !matches!(event, AgentEvent::PermissionRequest { .. })
+                    || info.is_none_or(|info| info.answer_tx.is_none())
+            }
+            Self::Chat { ui: None, .. } => true,
+            _ => false,
         }
     }
 
@@ -392,8 +433,8 @@ impl Upstream {
     /// move and for a session that already reports to a chat.
     fn adopted(&self) -> Option<Self> {
         let Self::Parent {
+            tx,
             adoption: Some(adoption),
-            ..
         } = self
         else {
             return None;
@@ -403,6 +444,7 @@ impl Upstream {
             session: home.chat,
             plugin: Arc::clone(&adoption.plugin),
             ui: adoption.ui.clone(),
+            host: adoption.ui.is_none().then(|| tx.clone()),
             registry: adoption.registry.clone(),
             id: adoption.id.clone(),
         })
@@ -472,9 +514,9 @@ impl Upstream {
 ///
 /// A ctx session switches to the chat between two events once its call moved,
 /// so none is reordered. The parent's run is still live at the switch, so the
-/// events it already got are not stale yet. Headless, nobody reads that chat,
-/// so every ask sent there is answered as unattended instead of parking the
-/// session for good.
+/// events it already got are not stale yet. Headless, an ask sent there is
+/// answered as unattended instead of parking the session for good, unless the
+/// chat's stream can carry the answer back (see `Upstream::unattended`).
 ///
 /// `feed` gets what this session did itself, never what a nested subagent
 /// handed up, so a card counts only its own session's calls and turns.
@@ -489,7 +531,7 @@ async fn relay_session_events(
     let mut cost = None;
     while let Some(mut envelope) = sub_events.next().await {
         upstream.follow_move();
-        if matches!(upstream, Upstream::Chat { ui: None, .. })
+        if upstream.unattended(&envelope.event, subagent_info.get())
             && let Some(answer) = unattended_answer(&envelope.event)
         {
             if let Some(answers) = subagent_info.get().and_then(|i| i.answer_tx.as_ref()) {
@@ -508,7 +550,7 @@ async fn relay_session_events(
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
                 if let Some(sink) = &live_sink {
-                    let _ = sink.send(ToolLive::Usage(turn.usage.format_sum_cost(cost)));
+                    let _ = sink.send(ToolLive::Usage(turn.usage.format_total_cost(cost)));
                 }
                 // Updated before the tab hears of the turn, so whoever sees
                 // the bill in the chat also sees it in `maki.agent.list()`.
@@ -853,9 +895,11 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 ///   `on_annotation` (function?) - called with an annotation string for each
 ///     annotation event. Must not yield. A call a `permission.prompt` layer
 ///     allowed arrives as `"allowed by <plugin>"`. Without this callback that
-///     mark goes on your own tool's row instead.
-///   `on_usage` (function?) - called with a formatted cumulative token usage
-///     string. Must not yield.
+///     mark goes on your own tool's row instead. A subagent running another
+///     model than yours arrives as that model's spec.
+///   `on_usage` (function?) - called with a subagent's running total cost
+///     after each of its turns, like `"$0.072"`, or its token counts when the
+///     model has no price. Must not yield.
 ///   `on_movable` (function?) - called with `true` when the child registers
 ///     `ctx:on_background`, so the caller knows it may outlive the turn, and
 ///     `false` if it loses that. Must not yield.
@@ -1077,6 +1121,8 @@ async fn dispatch_child(
 ///     session has ended.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
+///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`.
+///     Requires `session_read`. Tools and permissions still come from the new session.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1139,6 +1185,13 @@ async fn session(
             (agent_ctx, opts, Some((session, task, cancel)))
         }
     };
+    let history = match opts.opt::<UserDataRef<SessionCheckpoint>>("checkpoint")? {
+        Some(saved) => {
+            require(&lua, &perms, Permission::SessionRead)?;
+            History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
+        }
+        None => History::new(Vec::new()),
+    };
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
     let tools_val: Option<LuaValue> = opts.opt("tools")?;
@@ -1165,10 +1218,14 @@ async fn session(
             Arc::clone(&agent_ctx.provider),
         )
     };
-    // A standalone task shows its model via SubagentInfo on the header;
-    // a dispatching caller (batch) gets the same thing as a live annotation.
-    if let Some(sink) = &agent_ctx.live_sink {
-        let _ = sink.send(ToolLive::Annotation(model.spec()));
+    // Only a model other than the parent's is news. A standalone task shows
+    // it via SubagentInfo on the header; a dispatching caller (batch) gets
+    // the same thing as a live annotation.
+    let spec = model.spec();
+    if let Some(sink) = &agent_ctx.live_sink
+        && spec != agent_ctx.model.spec()
+    {
+        let _ = sink.send(ToolLive::Annotation(spec));
     }
 
     let mut tools_json = match tools_val {
@@ -1285,6 +1342,7 @@ async fn session(
             session: *session,
             plugin: Arc::clone(&plugin),
             ui,
+            host: None,
             registry: registry.clone(),
             id: ui_id.clone(),
         },
@@ -1425,9 +1483,8 @@ async fn session(
             .mcp
             .as_ref()
             .filter(|_| mcp_enabled)
-            .map(McpSession::fresh),
-        history: History::new(Vec::new())
-            .with_mirror(Arc::clone(cancellation.control.transcript())),
+            .map(|mcp| McpSession::new(McpHandle::clone(mcp), history.as_slice())),
+        history: history.with_mirror(Arc::clone(cancellation.control.transcript())),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::clone(&agent_ctx.instruction_files),
@@ -2018,20 +2075,22 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// result and runs another turn, and `text` is that last turn's. Closing the
 /// session, or the end of the task that opened it, stops such calls.
 ///
-/// With `view`, maki draws a live card of the run into that buffer: a status
-/// line, the latest tool calls with their results, and the last line of the
-/// subagent's text. Show it on the tool call's row with `ctx:live_buf()`.
-/// Make the buffer with `maki.ui.buf({ scratch = true })`, so the row stays
-/// empty until the card has something to show. Pass the same buffer to the
-/// next prompt to keep its counts. A successful run empties the buffer, so
-/// the tool's reply can use the row. A failed or cancelled run leaves its
-/// last frame there.
+/// With `view`, maki draws a live card of the run into that buffer, in the
+/// same marks as the chat's own tool rows: the latest tool calls, and while no
+/// call runs, what the subagent does instead (thinking, a retry, or the first
+/// line of the text it writes). A step that runs 10 seconds or more shows how
+/// long it has run. Show the card on the tool call's row with
+/// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
+/// so the row stays empty until the card has something to show. Pass the same
+/// buffer to the next prompt to keep its calls. A successful run empties the
+/// buffer, so the tool's reply can use the row. A failed or cancelled run
+/// leaves its last frame there.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
 ///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
-///   `lines` (integer?) - lines below the status line, shared by the tool
-///     calls and the streamed text. Clamped to 1 to 12. Default: 4.
+///   `lines` (integer?) - lines the card shows, shared by the tool calls and
+///     the line for what the subagent does now. Clamped to 1 to 12. Default: 4.
 /// @return (table?, string?) Result table on success, or `(nil, err)` on
 /// failure. A run cut short after streaming some text hands you both: the
 /// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
@@ -2258,6 +2317,25 @@ fn send(
     ))
 }
 
+struct SessionCheckpoint(Arc<HistorySnapshot>);
+
+impl UserData for SessionCheckpoint {}
+
+/// Keep an in-memory copy of the conversation to continue after `:close()`.
+/// Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
+/// messages and their request prefix, not the running agent or its tools.
+///
+/// @return (userdata?) A checkpoint, or nil for an empty, active or ended session.
+#[lua_fn]
+fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoint>> {
+    let control = &this.cancellation.control;
+    let history = control.transcript().load_full();
+    Ok((control.ended().is_none()
+        && control.activity() == Activity::Idle
+        && !history.messages.is_empty())
+    .then_some(SessionCheckpoint(history)))
+}
+
 /// Close the session and flush its history back to the parent agent. Calling
 /// it more than once is safe.
 ///
@@ -2315,7 +2393,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
@@ -2360,7 +2438,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::api::card::{CANCELLED, RUNNING, STYLE_TOOL, TEXT_INDENT};
+    use crate::api::card::{RUNNING_MARK, STYLE_TOOL};
     use crate::api::task::create_task_table;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
@@ -3250,6 +3328,7 @@ mod tests {
             session,
             plugin: Arc::from(PLUGIN),
             ui: Some(ui_tx),
+            host: None,
             registry: BackgroundTasks::default(),
             id: PARENT_ID.into(),
         }
@@ -3295,6 +3374,7 @@ mod tests {
             session,
             plugin: Arc::from(PLUGIN),
             ui: watched.then_some(ui_tx),
+            host: None,
             registry: BackgroundTasks::default(),
             id: PARENT_ID.into(),
         };
@@ -3347,8 +3427,8 @@ mod tests {
         .await;
 
         let expected_live = [
-            tokens(100, 20).format_sum_cost(Some(0.25)),
-            tokens(50, 10).format_sum_cost(Some(0.75)),
+            tokens(100, 20).format_total_cost(Some(0.25)),
+            tokens(50, 10).format_total_cost(Some(0.75)),
         ];
         assert_eq!(live_usages(&mut live_rx), expected_live);
         assert_eq!(done_rx.try_recv(), Ok(()));
@@ -3556,7 +3636,7 @@ mod tests {
     }
 
     /// One run with an event of every kind a card shows, and of every kind it
-    /// must not: pending calls, live output, the transcript and a nested run.
+    /// must not: live output, the transcript and a nested run.
     fn activity_run() -> Vec<Envelope> {
         let [error, done] = run_end();
         let text = || AgentEvent::TextDelta {
@@ -3564,6 +3644,10 @@ mod tests {
         };
         vec![
             own(text()),
+            own(AgentEvent::ToolPending {
+                id: CALL_ID.into(),
+                name: ASKING_TOOL.into(),
+            }),
             own(AgentEvent::ToolStart(Box::new(ToolStartEvent {
                 id: CALL_ID.into(),
                 tool: ASKING_TOOL.into(),
@@ -3574,10 +3658,6 @@ mod tests {
                 raw_input: None,
                 output: None,
             }))),
-            own(AgentEvent::ToolPending {
-                id: CALL_ID.into(),
-                name: ASKING_TOOL.into(),
-            }),
             own(AgentEvent::ToolOutput {
                 id: CALL_ID.into(),
                 content: TOOL_OUTPUT.into(),
@@ -3641,8 +3721,13 @@ mod tests {
             feed,
             [
                 SessionActivity::Text(PARTIAL_TEXT.into()),
+                SessionActivity::ToolPending {
+                    id: CALL_ID.into(),
+                    tool: ASKING_TOOL.into(),
+                },
                 SessionActivity::ToolStart {
                     id: CALL_ID.into(),
+                    tool: ASKING_TOOL.into(),
                     header: vec![SnapshotSpan {
                         text: CALL_SUMMARY.into(),
                         style: SpanStyle::Named(STYLE_TOOL.into()),
@@ -3750,7 +3835,7 @@ mod tests {
     }
 
     fn card_text(turn: usize) -> String {
-        format!("{TEXT_INDENT}{}", streamed_line(turn).trim_end())
+        format!("{RUNNING_MARK}{}", streamed_line(turn).trim_end())
     }
 
     fn hanging_provider(
@@ -3776,7 +3861,7 @@ mod tests {
 
         let ((text, error), ()) = futures::future::join(prompt_card(&lua, &sess, &buf), async {
             assert_eq!(streamed.recv().await, Some(1));
-            shown_until(&buf, |lines| lines == [RUNNING.to_owned(), card_text(1)]).await;
+            shown_until(&buf, |lines| lines == [card_text(1)]).await;
             replies.send(FIRST_REPLY).unwrap();
         })
         .await;
@@ -3808,9 +3893,13 @@ mod tests {
             )
             .await;
 
-            assert_eq!(shown(&buf)[0], RUNNING, "a drop paints nothing itself");
+            assert_eq!(
+                shown(&buf),
+                [card_text(turn)],
+                "a drop paints nothing itself"
+            );
             owed_paints(&lua).paint();
-            assert_eq!(shown(&buf), [CANCELLED.to_owned(), card_text(turn)]);
+            assert!(shown(&buf).is_empty(), "an ending drops the now line");
         }
     }
 

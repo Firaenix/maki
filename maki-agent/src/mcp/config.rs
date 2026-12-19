@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,17 @@ const MCP_CONFIG_FILE: &str = "mcp.toml";
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const SECRET_NEEDS_CLIENT_ID: &str = "oauth.client_secret needs client_id";
 const HTTPS_CALLBACK_NEEDS_PORT: &str = "oauth.callback_scheme \"https\" needs callback_port to match the redirect URI registered with the provider";
+const AUTH_PARAM_RESERVED: &str = "is set by the login itself";
+const RESERVED_AUTH_PARAMS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "resource",
+];
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -232,6 +243,8 @@ pub struct OauthClientConfig {
     /// listener, so the user pastes the redirect URL from the browser instead.
     #[serde(default)]
     pub callback_scheme: CallbackScheme,
+    #[serde(default)]
+    pub auth_params: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +417,15 @@ pub fn parse_server(
                 if oauth.callback_scheme == CallbackScheme::Https && oauth.callback_port.is_none() {
                     return Err(McpError::Config(format!(
                         "server '{name}' {HTTPS_CALLBACK_NEEDS_PORT}"
+                    )));
+                }
+                if let Some(key) = oauth
+                    .auth_params
+                    .keys()
+                    .find(|k| RESERVED_AUTH_PARAMS.contains(&k.as_str()))
+                {
+                    return Err(McpError::Config(format!(
+                        "server '{name}' oauth.auth_params.{key} {AUTH_PARAM_RESERVED}"
                     )));
                 }
             }
@@ -823,6 +845,26 @@ oauth = { client_id = "acme-client", client_secret = "${MAKI_TEST_MCP_UNSET_8442
     }
 
     #[test]
+    fn oauth_auth_params_parse() {
+        let config: McpConfig = toml::from_str(
+            r#"
+[mcp.acme]
+url = "https://mcp.acme.example.com/mcp"
+oauth = { client_id = "acme-client", auth_params = { access_type = "offline", prompt = "consent" } }
+"#,
+        )
+        .unwrap();
+        match parse("acme", config.mcp["acme"].clone()).unwrap().transport {
+            Transport::Http { oauth, .. } => {
+                let params = oauth.unwrap().auth_params;
+                assert_eq!(params["access_type"], "offline");
+                assert_eq!(params["prompt"], "consent");
+            }
+            _ => panic!("expected Http"),
+        }
+    }
+
+    #[test]
     fn oauth_client_secret_and_port_optional() {
         let config: McpConfig = toml::from_str(
             "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = { client_id = \"acme-client\" }\n",
@@ -869,6 +911,7 @@ oauth = { client_id = "acme-client", client_secret = "${MAKI_TEST_MCP_UNSET_8442
 
     #[test_case("client_id = \"acme-client\", callback_scheme = \"https\"", HTTPS_CALLBACK_NEEDS_PORT ; "https_without_port")]
     #[test_case("client_secret = \"s3cret\"",                                  SECRET_NEEDS_CLIENT_ID    ; "secret_without_client_id")]
+    #[test_case("auth_params = { state = \"fixed\" }",                         AUTH_PARAM_RESERVED       ; "auth_params_reserved")]
     fn oauth_invalid_rejected(fields: &str, expected: &str) {
         let config: McpConfig = toml::from_str(&format!(
             "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = {{ {fields} }}\n"

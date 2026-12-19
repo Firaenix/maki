@@ -317,19 +317,22 @@ Defaults: deepseek-flash (medium), deepseek-v4-pro (strong)
 
 - **Env var**: `MISTRAL_API_KEY`
 - **API**: `https://api.mistral.ai/v1`
-- **Features**: `/usage` shows the plan and the monthly Vibe Code allowance. The allowance shows only when the key has the `see_org_inference_usage` permission
+- **Features**: `/usage` shows the plan, the monthly API allowance, and per-key spending limits. Budget and limits show only when the key has the `see_org_inference_usage` permission
 
 | Tier | Models | Pricing (in/out per 1M tokens) | Context |
 |------|--------|-------------------------------|---------|
 | Weak | **zai-glm-5-3-flash** (default) | $0.15 / $0.50 | 1000K ctx / 131K out |
 | Weak | ministral-14b-latest, ministral-14b-2512 | $0.20 / $0.20 | 262K ctx |
-| Medium | **mistral-small-latest, mistral-small-2603** (default) | $0.15 / $0.60 | 262K ctx |
+| Medium | **mistral-5-nano, mistral-5-0-nano** (default) | $0.10 / $0.30 | 1000K ctx / 262K out |
+| Medium | mistral-small-latest, mistral-small-2603 | $0.15 / $0.60 | 262K ctx |
 | Medium | deepseek-v4-1-flash-1017 | $0.30 / $1.20 | 1000K ctx / 131K out |
-| Strong | **mistral-large-4, mistral-large-4-0** (default) | $0.70 / $2.10 | 1000K ctx |
-| Strong | mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604 | $1.50 / $7.50 | 262K ctx |
-| Strong | zai-glm-latest, zai-glm-5-3, zai-glm-5 | $1.40 / $4.40 | 1000K ctx / 131K out |
+| Strong | **mistral-5-flash, mistral-5-0-flash** (default) | $0.21 / $0.60 | 1000K ctx / 262K out |
+| Strong | mistral-large-4, mistral-large-4-0, mistral-large-latest | $0.70 / $2.10 | 1000K ctx |
+| Strong | mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium, mistral-medium-3, magistral-medium-latest | $1.50 / $7.50 | 262K ctx |
+| Strong | zai-glm-5-4 | unknown | 1000K ctx / 131K out |
+| Strong | zai-glm-latest, zai-glm-5-3, zai-glm-5, glm-5-latest, glm-5-latest-short | $1.40 / $4.40 | 1000K ctx / 131K out |
 
-Defaults: mistral-large-4 (strong), mistral-small-latest (medium), zai-glm-5-3-flash (weak)
+Defaults: mistral-5-flash (strong), mistral-5-nano (medium), zai-glm-5-3-flash (weak)
 
 ### OpenRouter
 
@@ -581,9 +584,6 @@ Maki sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI
 Some built-ins ship multiple plans (different base URLs or default models). `maki auth login <provider>` asks which plan to use when more than one exists. You can also set it in TOML:
 
 ```toml
-[mistral]
-plan = "coding"
-
 [zai]
 plan = "coding"
 ```
@@ -592,8 +592,6 @@ Current plans:
 
 | Provider | Plan | What it does |
 |----------|------|--------------|
-| Mistral | `standard` | Standard at `https://api.mistral.ai/v1`, default `mistral/mistral-large-4` |
-| Mistral | `coding` | Vibe / Coding at `https://api.mistral.ai/v1`, default `mistral/mistral-vibe-cli-latest` |
 | Z.AI | `standard` | Pay-as-you-go at `https://api.z.ai/api/paas/v4`, default `zai/glm-5.3` |
 | Z.AI | `coding` | Coding plan at `https://api.z.ai/api/coding/paas/v4`, default `zai/glm-5.4` |
 

@@ -37,7 +37,7 @@ local opts = maki.api.register_options({
   live_lines = {
     default = 4,
     min = 1,
-    desc = "Lines of recent calls and text under the live card's status line, at most 12.",
+    desc = "Lines of recent calls and live activity the card shows while the subagent runs, at most 12.",
   },
   allow_background = {
     default = true,
@@ -66,11 +66,15 @@ local schema = {
   properties = {
     description = {
       type = "string",
-      description = "Short (3-5 words) description of the task",
+      description = "Short description (3-5 words). Ignored on resume.",
     },
     prompt = {
       type = "string",
-      description = "Detailed task prompt for the agent",
+      description = "Detailed task prompt for the agent, or new instructions on resume.",
+    },
+    resume = {
+      type = "string",
+      description = "Failed task id. Reuses the original input and tool results.",
     },
     subagent_type = {
       type = "string",
@@ -226,7 +230,7 @@ function Runner.prepare(input, ctx)
   }
 end
 
--- Nudges go on the same card, so its counts carry over from the first prompt.
+-- Nudges go on the same card, so its calls carry over from the first prompt.
 function Runner.run(sess, prepared, card)
   local prompt_opts = Runner.live and { view = card, lines = Runner.live_lines } or nil
   local capture = prepared.capture

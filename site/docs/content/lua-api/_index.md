@@ -1737,9 +1737,11 @@ through optional callbacks while the tool runs.
   - `on_annotation` (`function?`) called with an annotation string for each
     annotation event. Must not yield. A call a `permission.prompt` layer
     allowed arrives as `"allowed by <plugin>"`. Without this callback that
-    mark goes on your own tool's row instead.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
+    mark goes on your own tool's row instead. A subagent running another
+    model than yours arrives as that model's spec.
+  - `on_usage` (`function?`) called with a subagent's running total cost
+    after each of its turns, like `"$0.072"`, or its token counts when the
+    model has no price. Must not yield.
   - `on_movable` (`function?`) called with `true` when the child registers
     `ctx:on_background`, so the caller knows it may outlive the turn, and
     `false` if it loses that. Must not yield.
@@ -1839,6 +1841,8 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
+    Requires `session_read`. Tools and permissions still come from the new session.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -1951,22 +1955,24 @@ keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
-With `view`, maki draws a live card of the run into that buffer: a status
-line, the latest tool calls with their results, and the last line of the
-subagent's text. Show it on the tool call's row with `ctx:live_buf()`.
-Make the buffer with `maki.ui.buf({ scratch = true })`, so the row stays
-empty until the card has something to show. Pass the same buffer to the
-next prompt to keep its counts. A successful run empties the buffer, so
-the tool's reply can use the row. A failed or cancelled run leaves its
-last frame there.
+With `view`, maki draws a live card of the run into that buffer, in the
+same marks as the chat's own tool rows: the latest tool calls, and while no
+call runs, what the subagent does instead (thinking, a retry, or the first
+line of the text it writes). A step that runs 10 seconds or more shows how
+long it has run. Show the card on the tool call's row with
+`ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
+so the row stays empty until the card has something to show. Pass the same
+buffer to the next prompt to keep its calls. A successful run empties the
+buffer, so the tool's reply can use the row. A failed or cancelled run
+leaves its last frame there.
 
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) lines below the status line, shared by the tool
-    calls and the streamed text. Clamped to 1 to 12. Default: 4.
+  - `lines` (`integer?`) lines the card shows, shared by the tool calls and
+    the line for what the subagent does now. Clamped to 1 to 12. Default: 4.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -2031,6 +2037,20 @@ if not ok then maki.log.warn(err) end
 -- Stop a subagent heading the wrong way, mid tool call.
 sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
 ```
+
+---
+
+### `Session:checkpoint()` {#Session-checkpoint}
+
+```lua
+Session:checkpoint()
+```
+
+Keep an in-memory copy of the conversation to continue after `:close()`.
+Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
+messages and their request prefix, not the running agent or its tools.
+
+**Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
 
 ---
 

@@ -1150,14 +1150,8 @@ impl<'h> Agent<'h> {
             .map(|live| Arc::clone(live.tools.filter()))
             .ok_or_else(no_frame)?;
         let ctx = self.tool_context(filter);
-        tool_dispatch::process_tool_calls(
-            response,
-            &mut self.recent_calls,
-            self.history,
-            &self.event_tx,
-            &ctx,
-        )
-        .await
+        tool_dispatch::process_tool_calls(response, &mut self.recent_calls, self.history, &ctx)
+            .await
     }
 
     fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
@@ -1393,11 +1387,14 @@ pub(crate) mod testing {
 
     use maki_config::project::{self, TrustMode};
     use maki_config::{DefaultEffect, ModelPolicy, PermissionsConfig};
-    use maki_providers::Model;
     use maki_providers::provider::Provider;
+    use maki_providers::{
+        ContentBlock, Message, Model, Role, StopReason, StreamResponse, TokenUsage,
+    };
 
     use super::AgentParams;
     use crate::agent::frame::{RunContext, RunContextBuilder};
+    use crate::agent::history::{History, USER_CANCEL_MARKER};
     use crate::cancel::CancelMap;
     use crate::permissions::PermissionManager;
     use crate::prompt::ResolvedPrompts;
@@ -1406,6 +1403,7 @@ pub(crate) mod testing {
 
     const TEST_DIR: &str = "/tmp";
     const SYSTEM: &str = "system";
+    pub(crate) const RESPONSE_TEXT: &str = "response";
 
     pub(crate) fn agent_params(provider: Arc<dyn Provider>, model: Model) -> AgentParams {
         AgentParams {
@@ -1440,6 +1438,34 @@ pub(crate) mod testing {
 
     pub(crate) fn fixed_context() -> RunContext {
         RunContext::fixed(SYSTEM.into(), RequestTools::default())
+    }
+
+    pub(crate) fn default_model() -> Model {
+        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+    }
+
+    pub(crate) fn text_response(stop_reason: StopReason) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: RESPONSE_TEXT.into(),
+                }],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(stop_reason),
+            ..Default::default()
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_ends_with_cancel_marker(history: &History) {
+        let last = history.as_slice().last().unwrap();
+        assert!(matches!(last.role, Role::User));
+        assert!(
+            matches!(&last.content[0], ContentBlock::Text { text } if text == USER_CANCEL_MARKER)
+        );
     }
 
     pub(crate) fn sync_builder(
@@ -1478,7 +1504,10 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::compaction::{CompactReason, FIELD_CONTINUE};
-    use super::testing::{agent_params, fixed_context, sync_builder};
+    use super::testing::{
+        RESPONSE_TEXT, agent_params, assert_ends_with_cancel_marker, default_model, fixed_context,
+        sync_builder, text_response,
+    };
     use super::*;
     use crate::CompactRequest;
     use crate::agent::Transcript;
@@ -1503,7 +1532,6 @@ mod tests {
     const MOVING_TOOL: &str = "moving_probe";
     const MOVING_RECEIPT: &str = "Moved to the background. End your turn.";
     const QUEUED_MESSAGES: [&str; 3] = ["first", "second", "third"];
-    const RESPONSE_TEXT: &str = "response";
     const THOUGHT: &str = "pondered";
     const THOUGHT_SIGNATURE: &str = "sig";
     const STALE_THINKING_MSG: &str = "thinking from before a new frame must not stay signed";
@@ -1677,27 +1705,8 @@ mod tests {
         }
     }
 
-    fn default_model() -> Model {
-        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
-    }
-
     fn tool_search_model() -> Model {
         Model::from_spec("anthropic/claude-sonnet-4-5").unwrap()
-    }
-
-    fn text_response(stop_reason: StopReason) -> StreamResponse {
-        StreamResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: RESPONSE_TEXT.into(),
-                }],
-                ..Default::default()
-            },
-            usage: TokenUsage::default(),
-            stop_reason: Some(stop_reason),
-            ..Default::default()
-        }
     }
 
     fn empty_response() -> StreamResponse {
@@ -2631,15 +2640,6 @@ mod tests {
         model.context_window = context_window;
         model.max_output_tokens = Some(max_output_tokens);
         model
-    }
-
-    #[track_caller]
-    fn assert_ends_with_cancel_marker(history: &History) {
-        let last = history.as_slice().last().unwrap();
-        assert!(matches!(last.role, Role::User));
-        assert!(
-            matches!(&last.content[0], ContentBlock::Text { text } if text == USER_CANCEL_MARKER)
-        );
     }
 
     /// A truncated answer buys another turn, but only until one of the two

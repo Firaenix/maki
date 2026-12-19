@@ -3,6 +3,7 @@ mod issuer_fallback;
 pub mod manual;
 mod store;
 
+use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::Path;
 use std::time::Duration;
@@ -255,6 +256,7 @@ async fn login(
         callback_path,
         callback_hostname,
         callback_scheme,
+        auth_params,
     } = static_client;
     let callback = CallbackServer::bind(
         callback_port,
@@ -298,7 +300,7 @@ async fn login(
     };
     manager.configure_client(client_config(&record))?;
 
-    let auth_url = with_google_offline_access(manager.get_authorization_url(&scopes).await?);
+    let auth_url = with_auth_params(manager.get_authorization_url(&scopes).await?, &auth_params);
     let state = query_param(&auth_url, STATE_PARAM)
         .ok_or_else(|| OAuthError::Other("authorization URL carries no state".into()))?;
     // rmcp keeps the resource it discovered to itself, so it's read off the URL.
@@ -411,27 +413,14 @@ fn can_reuse_client(record: &McpAuthData, redirect_uri: &str) -> bool {
         && (record.client_secret.is_none() || record.client_secret_expires_at.is_some())
 }
 
-const GOOGLE_AUTH_HOST: &str = "accounts.google.com";
-
-/// Google ignores `offline_access` and only issues a refresh token for
-/// `access_type=offline`; `prompt=consent` makes it reissue one on re-login.
-fn with_google_offline_access(auth_url: String) -> String {
+fn with_auth_params(auth_url: String, params: &BTreeMap<String, String>) -> String {
+    if params.is_empty() {
+        return auth_url;
+    }
     let Ok(mut url) = Url::parse(&auth_url) else {
         return auth_url;
     };
-    if url.host_str() != Some(GOOGLE_AUTH_HOST) {
-        return auth_url;
-    }
-    let has = |key: &str| url.query_pairs().any(|(k, _)| k == key);
-    let (has_access_type, has_prompt) = (has("access_type"), has("prompt"));
-    let mut pairs = url.query_pairs_mut();
-    if !has_access_type {
-        pairs.append_pair("access_type", "offline");
-    }
-    if !has_prompt {
-        pairs.append_pair("prompt", "consent");
-    }
-    drop(pairs);
+    url.query_pairs_mut().extend_pairs(params);
     url.into()
 }
 
@@ -448,15 +437,18 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
-    #[test_case("https://accounts.google.com/o/oauth2/v2/auth?state=s", Some("offline"), Some("consent") ; "google")]
-    #[test_case("https://accounts.google.com/auth?state=s&prompt=none", Some("offline"), Some("none")   ; "google_keeps_prompt")]
-    #[test_case("https://auth.example.com/authorize?state=s",           None,            None            ; "other_host")]
-    fn google_auth_url_requests_offline_access(
-        url: &str,
+    #[test_case(&[("access_type", "offline"), ("prompt", "consent")], Some("offline"), Some("consent") ; "appended")]
+    #[test_case(&[],                                                  None,            None            ; "none_configured")]
+    fn auth_params_reach_the_authorization_url(
+        params: &[(&str, &str)],
         access_type: Option<&str>,
         prompt: Option<&str>,
     ) {
-        let url = with_google_offline_access(url.to_owned());
+        let params = params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let url = with_auth_params("https://auth.example.com/authorize?state=s".into(), &params);
         assert_eq!(query_param(&url, "access_type").as_deref(), access_type);
         assert_eq!(query_param(&url, "prompt").as_deref(), prompt);
         assert_eq!(query_param(&url, STATE_PARAM).as_deref(), Some("s"));
