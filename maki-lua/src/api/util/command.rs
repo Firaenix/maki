@@ -17,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::api::ui::marks::Mark;
+use crate::api::ui::status_bar::StatusBarLayout;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::key::Key;
@@ -133,6 +134,9 @@ pub struct HintSnapshot {
     pub entries: HintEntries,
     /// The segments, rendered as `[ text ]` on the right of the bar.
     pub segments: Vec<SegmentEntry>,
+    /// Declarative layout set by a plugin via `maki.ui.status_bar`, or `None`
+    /// for the built-in text status bar.
+    pub status_bar: Option<Arc<StatusBarLayout>>,
 }
 
 impl HintSnapshot {
@@ -199,9 +203,17 @@ impl HintWriter {
         )
     }
 
-    pub fn publish(&self, entries: HintEntries, segments: Vec<SegmentEntry>) {
-        self.store
-            .store(Arc::new(HintSnapshot { entries, segments }));
+    pub fn publish(
+        &self,
+        entries: HintEntries,
+        segments: Vec<SegmentEntry>,
+        status_bar: Option<Arc<StatusBarLayout>>,
+    ) {
+        self.store.store(Arc::new(HintSnapshot {
+            entries,
+            segments,
+            status_bar,
+        }));
     }
 }
 
@@ -1260,6 +1272,7 @@ mod tests {
         writer.publish(
             vec![hint(OTHER_PLUGIN, None, EVERY_TAB_HINT)],
             vec![segment(OTHER_PLUGIN, "2 running")],
+            None,
         );
 
         let snap = reader.load_full();
@@ -1303,6 +1316,7 @@ mod tests {
                 hint(SHADOWED_PLUGIN, Some(owner), SESSION_HINT),
             ],
             segments: Vec::new(),
+            status_bar: None,
         };
         let tab = if own_tab { owner } else { MakiId::generate() };
 

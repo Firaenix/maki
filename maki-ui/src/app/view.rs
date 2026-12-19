@@ -467,9 +467,16 @@ impl App {
             yolo: self.permissions.is_yolo(),
             plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
                 snap.visible_segments(self.state.session.id)
-                    .map(|segment| (segment.text.clone(), segment.style.clone()))
+                    .map(|segment| {
+                        (
+                            segment.id.clone(),
+                            segment.text.clone(),
+                            segment.style.clone(),
+                        )
+                    })
                     .collect()
             }),
+            layout: self.hints.get().and_then(|snap| snap.status_bar.as_deref()),
         };
         self.status_bar.view(frame, status_area, &ctx);
     }

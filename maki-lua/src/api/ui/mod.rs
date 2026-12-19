@@ -29,11 +29,13 @@ use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod marks;
+pub(crate) mod status_bar;
 pub(crate) mod syntax;
 pub(crate) mod win;
 
 use crate::runtime::{Lineage, highlight_job, plugin_loaded, with_task_bufs};
 use marks::{InputRule, InputRuleStore, PatternRule, parse_mark, parse_pushed_mark};
+use status_bar::{StatusBarLayout, parse_status_bar_layout};
 use syntax::parse_syntax;
 
 const CHAT_ITEM_ID_ERR: &str = "chat_item: id must be a non-blank string";
@@ -102,6 +104,9 @@ pub(crate) struct HintStore {
     /// session so one id's update never touches another's and removal is
     /// exact.
     segments: BTreeMap<HintSlot, BTreeMap<String, (String, String)>>,
+    /// Active plugin-defined status bar layout, replaced on set and cleared
+    /// when its owning plugin unloads or passes `nil`.
+    status_bar: Option<Arc<StatusBarLayout>>,
 }
 
 /// A `None` session shows in every tab.
@@ -112,6 +117,7 @@ impl HintStore {
         Self {
             hints: BTreeMap::new(),
             segments: BTreeMap::new(),
+            status_bar: None,
         }
     }
 
@@ -172,10 +178,25 @@ impl HintStore {
             .retain(|(owner, _), _| owner.as_ref() != plugin);
     }
 
+    pub fn set_status_bar(&mut self, layout: Arc<StatusBarLayout>) {
+        self.status_bar = Some(layout);
+    }
+
+    pub fn clear_status_bar(&mut self, plugin: &str) {
+        if self
+            .status_bar
+            .as_ref()
+            .is_some_and(|layout| layout.plugin.as_ref() == plugin)
+        {
+            self.status_bar = None;
+        }
+    }
+
     pub fn clear_plugin(&mut self, plugin: &str) {
         self.hints.retain(|(owner, _), _| owner.as_ref() != plugin);
         self.segments
             .retain(|(owner, _), _| owner.as_ref() != plugin);
+        self.clear_status_bar(plugin);
     }
 
     pub fn clear_session(&mut self, session: MakiId) {
@@ -208,6 +229,10 @@ impl HintStore {
                 })
             })
             .collect()
+    }
+
+    pub fn snapshot_status_bar(&self) -> Option<Arc<StatusBarLayout>> {
+        self.status_bar.clone()
     }
 }
 
@@ -266,8 +291,9 @@ pub(crate) fn publish_hint_snapshot(lua: &Lua) {
     if let Some(store) = lua.app_data_ref::<HintStore>() {
         let entries = store.snapshot_entries();
         let segments = store.snapshot_segments();
+        let status_bar = store.snapshot_status_bar();
         if let Some(writer) = lua.app_data_ref::<HintWriter>() {
-            writer.publish(entries, segments);
+            writer.publish(entries, segments, status_bar);
         }
     }
 }
@@ -770,6 +796,66 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
     }
     publish_hint_snapshot(lua);
     Ok(())
+}
+
+/// Configures the bottom status bar layout from declarative width tiers, or
+/// restores the built-in text bar when called with `nil`.
+///
+/// The host evaluates the layout synchronously on every frame, picking the
+/// widest tier whose `min_width` fits the terminal width. The spinner, error
+/// banner, retry banner, and flash messages remain host-owned. Safety badges
+/// (`restricted` and `yolo`) are always shown when active even if the active
+/// tier omits them. Calling `maki.ui.status_bar(nil)` or unloading the plugin
+/// that set the layout restores the built-in text status bar.
+///
+/// Each tier has `min_width` (integer, default `0`), optional `separator`
+/// (string), `left` (list of items), and `right` (list of items). An item is
+/// either a built-in segment name string or a table with one of:
+///
+/// - `kind` (string): built-in segment (`"mode"`, `"chat_name"`,
+///   `"auto_scroll"`, `"cwd"`, `"model"`, `"thinking"`, `"fast"`,
+///   `"workflow"`, `"restricted"`, `"yolo"`, `"plugins"`, `"context"`,
+///   `"cost"`, `"subsidy"`, `"global_cost"`).
+/// - `text` (string): literal text.
+/// - `id` (string): one segment registered with `maki.ui.status_segment`.
+///
+/// Table items also accept `icon` (string), `icons` (`{ build, plan, bash }`
+/// for `"mode"`), `style` (theme style name or inline `{ fg, bg, bold, ... }`),
+/// `format` (`"default"`, `"full"`, `"icon_only"`, `"short"`, `"percent"`,
+/// `"tokens"`), `max_width` (integer), `min_width` (integer), `prefix`
+/// (string), `suffix` (string), `sep` (string), `precision` (integer 0 to 4),
+/// and `strip_provider` (boolean).
+///
+/// @param layout table|nil Declarative layout table with `tiers`, optional `separator`, and optional `truncate_prefix`, or `nil` to reset.
+/// @return
+/// @example
+/// maki.ui.status_bar({
+///   separator = " · ",
+///   tiers = {
+///     { min_width = 80, left = { "mode" }, right = { "cwd", "model", "context", "cost" } },
+///     { min_width = 0, left = { "mode" }, right = { { kind = "context", format = "percent" } } },
+///   },
+/// })
+/// maki.ui.status_bar(nil)
+#[lua_fn]
+fn status_bar(lua: &Lua, #[ctx] plugin: Arc<str>, layout: Option<Table>) -> LuaResult<()> {
+    match layout {
+        None => {
+            if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+                store.clear_status_bar(&plugin);
+            }
+            publish_hint_snapshot(lua);
+            Ok(())
+        }
+        Some(tbl) => {
+            let parsed = Arc::new(parse_status_bar_layout(plugin, &tbl)?);
+            if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+                store.set_status_bar(parsed);
+            }
+            publish_hint_snapshot(lua);
+            Ok(())
+        }
+    }
 }
 
 /// Runs a built-in or plugin action by name, and returns whether it handled
@@ -1658,6 +1744,7 @@ lua_table! {
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
         manual set_window_title, manual input, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
+        manual status_bar,
     ]
 }
 
@@ -1676,6 +1763,7 @@ pub(crate) fn create_ui_table(
     set_cursor_shape__register(&t, lua, Arc::clone(&plugin))?;
     chat_item__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     status_segment__register(&t, lua, Arc::clone(&plugin))?;
+    status_bar__register(&t, lua, Arc::clone(&plugin))?;
     action__register(
         &t,
         lua,
@@ -2684,6 +2772,7 @@ mod tests {
         let snapshot = HintSnapshot {
             entries: Vec::new(),
             segments: store.snapshot_segments(),
+            status_bar: None,
         };
         let shown: Vec<&str> = snapshot
             .visible_segments(session)
@@ -2843,6 +2932,49 @@ mod tests {
                 .unwrap()
                 .snapshot_segments()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn status_bar_sets_resets_and_clears_on_unload() {
+        let (writer, reader) = HintWriter::new();
+        let lua = lua_with_ui(None);
+        lua.set_app_data(HintStore::new());
+        lua.set_app_data(writer);
+
+        lua.load(
+            "ui.status_bar({ tiers = { { min_width = 0, left = { 'mode' }, right = { 'context' } } } })",
+        )
+        .exec()
+        .unwrap();
+        let layout = reader
+            .load_full()
+            .status_bar
+            .clone()
+            .expect("layout should be published");
+        assert_eq!(layout.tiers.len(), 1);
+
+        lua.load("ui.status_bar(nil)").exec().unwrap();
+        assert!(
+            reader.load_full().status_bar.is_none(),
+            "nil resets to default status bar"
+        );
+
+        lua.load(
+            "ui.status_bar({ tiers = { { min_width = 0, left = { 'mode' }, right = { 'cost' } } } })",
+        )
+        .exec()
+        .unwrap();
+        assert!(reader.load_full().status_bar.is_some());
+
+        {
+            let mut store = lua.app_data_mut::<HintStore>().unwrap();
+            store.clear_plugin("test");
+        }
+        publish_hint_snapshot(&lua);
+        assert!(
+            reader.load_full().status_bar.is_none(),
+            "unloading the owning plugin clears the layout"
         );
     }
 

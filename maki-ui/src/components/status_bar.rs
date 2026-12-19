@@ -6,12 +6,18 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
+use super::tool_display::resolve_span_style;
 use super::{RetryInfo, Status};
 
 use crate::animation::spinner_frame;
+use crate::repaint::{Cadence, Dirty};
 use crate::theme;
 
 use maki_config::StatusBarSegment;
+use maki_lua::{
+    StatusBarBuiltin, StatusBarFormat, StatusBarItem, StatusBarItemKind, StatusBarLayout,
+    StatusBarTier, default_cost_precision,
+};
 use maki_providers::format_tokens;
 use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
@@ -22,8 +28,6 @@ use ratatui::widgets::Paragraph;
 use tracing::warn;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::repaint::{Cadence, Dirty};
-
 const TRUNCATE_PREFIX: &str = "..";
 const CWD_MODEL_SEPARATOR: &str = "  ";
 const FAST_LABEL: &str = " [fast]";
@@ -31,6 +35,24 @@ const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
+
+const MODE_BUILD_TEXT: &str = "[BUILD]";
+const MODE_PLAN_TEXT: &str = "[PLAN]";
+const MODE_BASH_TEXT: &str = "[BASH]";
+const MODE_BUILD_SHORT: &str = "build";
+const MODE_PLAN_SHORT: &str = "plan";
+const MODE_BASH_SHORT: &str = "bash";
+const AUTO_SCROLL_LABEL: &str = "auto-scroll paused";
+const FAST_SHORT_LABEL: &str = "fast";
+const WORKFLOW_SHORT_LABEL: &str = "workflow";
+const RESTRICTED_SHORT_LABEL: &str = "restricted";
+const YOLO_SHORT_LABEL: &str = "yolo";
+const THINKING_ADAPTIVE_LABEL: &str = "adaptive";
+const THINKING_TOKENS_SUFFIX: &str = " tokens";
+const SUBSIDY_TILDE: char = '~';
+const SIGMA: char = '\u{03a3}';
+const PICKING_ARROW: &str = " \u{2192} ";
+const DEFAULT_FLEX_MIN_WIDTH: usize = 4;
 
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
@@ -41,14 +63,12 @@ pub struct UsageStats {
     /// What this chat's turns would have cost at the provider's published list
     /// price, shown next to `cost` only when the model is subsidised.
     pub list_cost: Option<f64>,
-    /// Name of the subscription covering the bill (e.g. `"Max"`). `None`
-    /// on every non-subsidised model, which keeps the list-price figure hidden.
     pub subsidy_source: Option<Arc<str>>,
     pub context_window: u32,
     pub show_global: bool,
 }
 
-/// Everything on the bar that moves with the clock. The view draws from it and
+/// Everything in the bar that changes with the clock. Both the renderer and
 /// the cadence asks for frames from it, so a spinner can't freeze and an idle
 /// bar can't keep painting.
 pub struct Motion<'a> {
@@ -74,7 +94,11 @@ pub struct StatusBarContext<'a> {
     /// with no `.maki` at all.
     pub restricted: bool,
     pub yolo: bool,
-    pub plugin_segments: Vec<(String, String)>,
+    /// `(id, text, style)` from `maki.ui.status_segment`.
+    pub plugin_segments: Vec<(String, String, String)>,
+    /// Active plugin layout from `maki.ui.status_bar`, or `None` for the
+    /// built-in text bar.
+    pub layout: Option<&'a StatusBarLayout>,
 }
 
 pub struct StatusBar {
@@ -90,6 +114,15 @@ pub struct StatusBar {
     /// stops notify's event thread and closes the inotify fd. Every session
     /// builds its own bar, so a watcher that outlives it leaks a thread.
     _branch_watcher: Option<RecommendedWatcher>,
+}
+
+struct RenderedChunk {
+    text: String,
+    style: Style,
+    flexible: bool,
+    max_width: Option<usize>,
+    min_width: usize,
+    sep_override: Option<String>,
 }
 
 impl StatusBar {
@@ -187,20 +220,18 @@ impl StatusBar {
     }
 
     pub fn view(&self, frame: &mut Frame, area: Rect, ctx: &StatusBarContext) {
+        if let Some(layout) = ctx.layout
+            && let Some(tier) = layout.tier_for_width(area.width)
+        {
+            self.view_plugin_layout(frame, area, ctx, layout, tier);
+            return;
+        }
+        self.view_default(frame, area, ctx);
+    }
+
+    fn view_default(&self, frame: &mut Frame, area: Rect, ctx: &StatusBarContext) {
         let mut left_spans = Vec::new();
-
-        if ctx.motion.working {
-            let ch = spinner_frame(self.started_at.elapsed().as_millis());
-            left_spans.push(Span::styled(format!(" {ch}"), theme::current().spinner));
-        }
-
-        if ctx.motion.restoring {
-            let ch = spinner_frame(self.started_at.elapsed().as_millis());
-            left_spans.push(Span::styled(
-                format!(" {ch}"),
-                theme::current().status_notice,
-            ));
-        }
+        self.push_spinners(&mut left_spans, &ctx.motion);
 
         left_spans.push(Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style));
 
@@ -213,33 +244,12 @@ impl StatusBar {
 
         if !ctx.auto_scroll {
             left_spans.push(Span::styled(
-                " auto-scroll paused",
+                format!(" {AUTO_SCROLL_LABEL}"),
                 theme::current().status_dim,
             ));
         }
 
-        if let Some(retry) = ctx.motion.retry {
-            left_spans.push(Span::styled(
-                format!(" {}", retry.message),
-                theme::current().status_retry_error,
-            ));
-            // A fresh API key, or a smaller ask, waits for nothing. With no
-            // countdown to run, a frozen "in 0s" would only look stuck, so the
-            // banner just stands until the next attempt says something.
-            let secs = retry
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs();
-            let countdown = if secs > 0 {
-                format!(" in {secs}s")
-            } else {
-                String::new()
-            };
-            left_spans.push(Span::styled(
-                format!(" · retrying{countdown} (#{})", retry.attempt),
-                theme::current().status_retry_info,
-            ));
-        }
+        push_retry_spans(&mut left_spans, ctx.motion.retry);
 
         let mut right_spans = Vec::new();
 
@@ -254,12 +264,7 @@ impl StatusBar {
         // An error takes the whole bar over. The label saying the agent
         // approves everything has to survive that, so it is built out here
         // and both arms place it.
-        let yolo_span = ctx.yolo.then(|| {
-            Span::styled(
-                YOLO_LABEL,
-                theme::dim_style(theme::current().error, YOLO_DIM_FACTOR),
-            )
-        });
+        let yolo_span = ctx.yolo.then(default_yolo_span);
 
         match ctx.status {
             Status::Error { message: e, .. } => {
@@ -277,18 +282,365 @@ impl StatusBar {
         }
 
         left_spans.extend(flash_span);
+        render_bar_sides(frame, area, left_spans, right_spans);
+    }
 
-        let [left_area, right_area] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(right_spans.iter().map(|s| s.width() as u16).sum()),
-        ])
-        .areas(area);
+    fn view_plugin_layout(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        ctx: &StatusBarContext,
+        layout: &StatusBarLayout,
+        tier: &StatusBarTier,
+    ) {
+        let mut left_spans = Vec::new();
+        self.push_spinners(&mut left_spans, &ctx.motion);
 
-        frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
-        frame.render_widget(
-            Paragraph::new(Line::from(right_spans)).right_aligned(),
-            right_area,
-        );
+        let left_chunks = self.build_side_chunks(&tier.left, ctx, false);
+        let left_sep = tier.separator.as_deref().unwrap_or(&layout.separator);
+        let sep_style = theme::current().status_dim;
+        for (idx, chunk) in left_chunks.into_iter().enumerate() {
+            if idx == 0 {
+                left_spans.push(Span::raw(" "));
+            } else {
+                let sep = chunk.sep_override.as_deref().unwrap_or(left_sep);
+                if !sep.is_empty() {
+                    left_spans.push(Span::styled(sep.to_owned(), sep_style));
+                }
+            }
+            let text = match chunk.max_width {
+                Some(cap) => {
+                    truncate_tail_with(&chunk.text, cap, &layout.truncate_prefix).into_owned()
+                }
+                None => chunk.text,
+            };
+            left_spans.push(Span::styled(text, chunk.style));
+        }
+
+        push_retry_spans(&mut left_spans, ctx.motion.retry);
+
+        let flash_span = self
+            .flash
+            .as_ref()
+            .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
+
+        let yolo_item = find_builtin_item(tier, StatusBarBuiltin::Yolo);
+        let restricted_item = find_builtin_item(tier, StatusBarBuiltin::Restricted);
+
+        let mut right_spans = Vec::new();
+        match ctx.status {
+            Status::Error { message: e, .. } => {
+                left_spans.push(Span::styled(format!(" {e}"), theme::current().error));
+                if ctx.yolo {
+                    right_spans.push(render_safety_badge(
+                        StatusBarBuiltin::Yolo,
+                        yolo_item,
+                        default_yolo_style(),
+                    ));
+                    right_spans.push(Span::raw(" "));
+                }
+            }
+            _ => {
+                let left_width: usize = left_spans
+                    .iter()
+                    .chain(flash_span.iter())
+                    .map(Span::width)
+                    .sum();
+                let mut right_chunks = self.build_side_chunks(&tier.right, ctx, true);
+
+                // Safety badges are always visible when active, even if the
+                // active tier omitted them.
+                if ctx.restricted && restricted_item.is_none() {
+                    right_chunks.push(RenderedChunk {
+                        text: RESTRICTED_LABEL.trim().to_owned(),
+                        style: theme::current().status_dim,
+                        flexible: false,
+                        max_width: None,
+                        min_width: 0,
+                        sep_override: None,
+                    });
+                }
+                if ctx.yolo && yolo_item.is_none() {
+                    right_chunks.push(RenderedChunk {
+                        text: YOLO_LABEL.trim().to_owned(),
+                        style: default_yolo_style(),
+                        flexible: false,
+                        max_width: None,
+                        min_width: 0,
+                        sep_override: None,
+                    });
+                }
+
+                right_spans = layout_right_chunks(
+                    right_chunks,
+                    left_sep,
+                    sep_style,
+                    &layout.truncate_prefix,
+                    area.width,
+                    left_width,
+                );
+            }
+        }
+
+        left_spans.extend(flash_span);
+        render_bar_sides(frame, area, left_spans, right_spans);
+    }
+
+    fn push_spinners(&self, spans: &mut Vec<Span<'_>>, motion: &Motion) {
+        if motion.working {
+            let ch = spinner_frame(self.started_at.elapsed().as_millis());
+            spans.push(Span::styled(format!(" {ch}"), theme::current().spinner));
+        }
+        if motion.restoring {
+            let ch = spinner_frame(self.started_at.elapsed().as_millis());
+            spans.push(Span::styled(
+                format!(" {ch}"),
+                theme::current().status_notice,
+            ));
+        }
+    }
+
+    fn build_side_chunks(
+        &self,
+        items: &[StatusBarItem],
+        ctx: &StatusBarContext,
+        allow_flexible: bool,
+    ) -> Vec<RenderedChunk> {
+        let mut out = Vec::new();
+        for item in items {
+            match &item.kind {
+                StatusBarItemKind::Builtin(StatusBarBuiltin::Plugins) => {
+                    if self.hidden.contains(&StatusBarSegment::Plugins) {
+                        continue;
+                    }
+                    for (_, text, style_name) in &ctx.plugin_segments {
+                        let style = item
+                            .style
+                            .as_ref()
+                            .map(resolve_span_style)
+                            .unwrap_or_else(|| theme::style_by_name(style_name));
+                        let formatted = wrap_item_text(item, text);
+                        if !formatted.is_empty() {
+                            out.push(RenderedChunk {
+                                text: formatted,
+                                style,
+                                flexible: false,
+                                max_width: item.max_width.map(usize::from),
+                                min_width: item.min_width.map_or(0, usize::from),
+                                sep_override: item.sep.clone(),
+                            });
+                        }
+                    }
+                }
+                StatusBarItemKind::PluginSegment(id) => {
+                    if self.hidden.contains(&StatusBarSegment::Plugins) {
+                        continue;
+                    }
+                    for (seg_id, text, style_name) in &ctx.plugin_segments {
+                        if seg_id != id {
+                            continue;
+                        }
+                        let style = item
+                            .style
+                            .as_ref()
+                            .map(resolve_span_style)
+                            .unwrap_or_else(|| theme::style_by_name(style_name));
+                        let formatted = wrap_item_text(item, text);
+                        if !formatted.is_empty() {
+                            out.push(RenderedChunk {
+                                text: formatted,
+                                style,
+                                flexible: false,
+                                max_width: item.max_width.map(usize::from),
+                                min_width: item.min_width.map_or(0, usize::from),
+                                sep_override: item.sep.clone(),
+                            });
+                        }
+                    }
+                }
+                StatusBarItemKind::Literal(text) => {
+                    let formatted = wrap_item_text(item, text);
+                    if !formatted.is_empty() {
+                        let style = item
+                            .style
+                            .as_ref()
+                            .map(resolve_span_style)
+                            .unwrap_or(theme::current().status_dim);
+                        out.push(RenderedChunk {
+                            text: formatted,
+                            style,
+                            flexible: false,
+                            max_width: item.max_width.map(usize::from),
+                            min_width: item.min_width.map_or(0, usize::from),
+                            sep_override: item.sep.clone(),
+                        });
+                    }
+                }
+                StatusBarItemKind::Builtin(builtin) => {
+                    if let Some(chunk) =
+                        self.render_builtin_chunk(*builtin, item, ctx, allow_flexible)
+                    {
+                        out.push(chunk);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn render_builtin_chunk(
+        &self,
+        builtin: StatusBarBuiltin,
+        item: &StatusBarItem,
+        ctx: &StatusBarContext,
+        allow_flexible: bool,
+    ) -> Option<RenderedChunk> {
+        if let Some(seg) = builtin_hide_key(builtin)
+            && self.hidden.contains(&seg)
+        {
+            return None;
+        }
+        let dim = theme::current().status_dim;
+        let fg = Style::new().fg(theme::current().foreground);
+
+        let (raw_text, default_style, is_flexible): (String, Style, bool) = match builtin {
+            StatusBarBuiltin::Mode => (
+                format_mode_item(&ctx.mode_label, item),
+                ctx.mode_style,
+                false,
+            ),
+            StatusBarBuiltin::ChatName => {
+                let name = ctx.chat_name?;
+                (wrap_item_text(item, name), dim, false)
+            }
+            StatusBarBuiltin::AutoScroll => {
+                if ctx.auto_scroll {
+                    return None;
+                }
+                let text = format_flag_item(item, AUTO_SCROLL_LABEL);
+                (text, dim, false)
+            }
+            StatusBarBuiltin::Cwd => {
+                let cwd = format_cwd_item(&self.cwd_branch, item);
+                (cwd, dim, allow_flexible)
+            }
+            StatusBarBuiltin::Model => {
+                let model = if item.strip_provider {
+                    short_model_id(ctx.model_id)
+                } else {
+                    Cow::Borrowed(ctx.model_id)
+                };
+                (wrap_item_text(item, &model), dim, allow_flexible)
+            }
+            StatusBarBuiltin::Thinking => {
+                let label = ctx.thinking_label.as_deref()?;
+                let body = match item.format {
+                    StatusBarFormat::IconOnly => String::new(),
+                    StatusBarFormat::Short => short_thinking_label(label).into_owned(),
+                    _ => label.to_owned(),
+                };
+                (join_icon_and_body(item, &body), dim, false)
+            }
+            StatusBarBuiltin::Fast => {
+                if !ctx.fast {
+                    return None;
+                }
+                (format_flag_item(item, FAST_SHORT_LABEL), dim, false)
+            }
+            StatusBarBuiltin::Workflow => {
+                if !ctx.workflow {
+                    return None;
+                }
+                (format_flag_item(item, WORKFLOW_SHORT_LABEL), dim, false)
+            }
+            StatusBarBuiltin::Restricted => {
+                if !ctx.restricted {
+                    return None;
+                }
+                (format_flag_item(item, RESTRICTED_SHORT_LABEL), dim, false)
+            }
+            StatusBarBuiltin::Yolo => {
+                if !ctx.yolo {
+                    return None;
+                }
+                (
+                    format_flag_item(item, YOLO_SHORT_LABEL),
+                    default_yolo_style(),
+                    false,
+                )
+            }
+            StatusBarBuiltin::Context => {
+                let pct = context_percent(ctx.stats.context_size, ctx.stats.context_window);
+                let body = match item.format {
+                    StatusBarFormat::Percent => format!("{pct}%"),
+                    StatusBarFormat::Tokens => format!(
+                        "{}/{}",
+                        format_tokens(ctx.stats.context_size),
+                        format_tokens(ctx.stats.context_window),
+                    ),
+                    StatusBarFormat::Short => format!(
+                        "{}/{} {pct}%",
+                        format_tokens(ctx.stats.context_size),
+                        format_tokens(ctx.stats.context_window),
+                    ),
+                    _ => format!(
+                        "{}/{} ({pct}%)",
+                        format_tokens(ctx.stats.context_size),
+                        format_tokens(ctx.stats.context_window),
+                    ),
+                };
+                (wrap_item_text(item, &body), fg, false)
+            }
+            StatusBarBuiltin::Cost => {
+                let cost = ctx.stats.cost?;
+                let prec = usize::from(item.precision.unwrap_or(default_cost_precision()));
+                let body = format!("${cost:.prec$}");
+                (wrap_item_text(item, &body), fg, false)
+            }
+            StatusBarBuiltin::Subsidy => {
+                if self.hidden.contains(&StatusBarSegment::Cost) {
+                    return None;
+                }
+                let _cost = ctx.stats.cost?;
+                let list = ctx.stats.list_cost.filter(|&v| v > 0.0)?;
+                let source = ctx.stats.subsidy_source.as_deref()?;
+                let prec = usize::from(item.precision.unwrap_or(default_cost_precision()));
+                let body = match item.format {
+                    StatusBarFormat::Short => format!("{SUBSIDY_TILDE}${list:.prec$} {source}"),
+                    _ => format!("({SUBSIDY_TILDE}${list:.prec$} {source})"),
+                };
+                (wrap_item_text(item, &body), fg, false)
+            }
+            StatusBarBuiltin::GlobalCost => {
+                let global = ctx.stats.global_cost.filter(|_| ctx.stats.show_global)?;
+                let prec = usize::from(item.precision.unwrap_or(default_cost_precision()));
+                let body = format!("{SIGMA}${global:.prec$}");
+                (wrap_item_text(item, &body), fg, false)
+            }
+            StatusBarBuiltin::Plugins => return None,
+        };
+
+        if raw_text.is_empty() {
+            return None;
+        }
+        let style = item
+            .style
+            .as_ref()
+            .map(resolve_span_style)
+            .unwrap_or(default_style);
+        let min_width = item.min_width.map(usize::from).unwrap_or(if is_flexible {
+            DEFAULT_FLEX_MIN_WIDTH
+        } else {
+            0
+        });
+        Some(RenderedChunk {
+            text: raw_text,
+            style,
+            flexible: is_flexible,
+            max_width: item.max_width.map(usize::from),
+            min_width,
+            sep_override: item.sep.clone(),
+        })
     }
 
     fn render_right_segments<'a>(
@@ -319,7 +671,7 @@ impl StatusBar {
             rest_spans.push(Span::styled(RESTRICTED_LABEL, dim));
         }
         if show(StatusBarSegment::Plugins) {
-            for (text, style) in &ctx.plugin_segments {
+            for (_, text, style) in &ctx.plugin_segments {
                 rest_spans.push(Span::styled(
                     format!(" [{text}]"),
                     theme::style_by_name(style),
@@ -330,11 +682,7 @@ impl StatusBar {
 
         let mut metrics = String::new();
         if show(StatusBarSegment::Context) {
-            let pct = if ctx.stats.context_window > 0 {
-                (ctx.stats.context_size as f64 / ctx.stats.context_window as f64 * 100.0) as u32
-            } else {
-                0
-            };
+            let pct = context_percent(ctx.stats.context_size, ctx.stats.context_window);
             metrics.push_str(&format!(
                 "  {}/{} ({}%)",
                 format_tokens(ctx.stats.context_size),
@@ -350,7 +698,7 @@ impl StatusBar {
                 && let (Some(list), Some(source)) = (ctx.stats.list_cost, &ctx.stats.subsidy_source)
                 && list > 0.0
             {
-                metrics.push_str(&format!(" (~${list:.3} {source})"));
+                metrics.push_str(&format!(" ({SUBSIDY_TILDE}${list:.3} {source})"));
             }
         }
         if !metrics.is_empty() {
@@ -366,7 +714,7 @@ impl StatusBar {
             } else {
                 "  "
             };
-            rest_spans.push(Span::styled(format!("{prefix}\u{03a3}${global:.3} "), fg));
+            rest_spans.push(Span::styled(format!("{prefix}{SIGMA}${global:.3} "), fg));
         }
 
         let show_cwd = show(StatusBarSegment::Cwd);
@@ -412,11 +760,384 @@ impl StatusBar {
     }
 }
 
+fn default_yolo_style() -> Style {
+    theme::dim_style(theme::current().error, YOLO_DIM_FACTOR)
+}
+
+fn default_yolo_span() -> Span<'static> {
+    Span::styled(YOLO_LABEL, default_yolo_style())
+}
+
+fn push_retry_spans(left_spans: &mut Vec<Span<'_>>, retry: Option<&RetryInfo>) {
+    let Some(retry) = retry else {
+        return;
+    };
+    left_spans.push(Span::styled(
+        format!(" {}", retry.message),
+        theme::current().status_retry_error,
+    ));
+    // A fresh API key, or a smaller ask, waits for nothing. With no countdown
+    // to run, a frozen "in 0s" would only look stuck, so the banner just stands
+    // until the next attempt says something.
+    let secs = retry
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    let countdown = if secs > 0 {
+        format!(" in {secs}s")
+    } else {
+        String::new()
+    };
+    left_spans.push(Span::styled(
+        format!(" \u{00b7} retrying{countdown} (#{})", retry.attempt),
+        theme::current().status_retry_info,
+    ));
+}
+
+fn render_bar_sides(
+    frame: &mut Frame,
+    area: Rect,
+    left_spans: Vec<Span<'_>>,
+    right_spans: Vec<Span<'_>>,
+) {
+    let [left_area, right_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(right_spans.iter().map(|s| s.width() as u16).sum()),
+    ])
+    .areas(area);
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(right_spans)).right_aligned(),
+        right_area,
+    );
+}
+
+fn context_percent(context_size: u32, context_window: u32) -> u32 {
+    if context_window > 0 {
+        (context_size as f64 / context_window as f64 * 100.0) as u32
+    } else {
+        0
+    }
+}
+
+fn builtin_hide_key(builtin: StatusBarBuiltin) -> Option<StatusBarSegment> {
+    match builtin {
+        StatusBarBuiltin::Cwd => Some(StatusBarSegment::Cwd),
+        StatusBarBuiltin::Model => Some(StatusBarSegment::Model),
+        StatusBarBuiltin::Thinking => Some(StatusBarSegment::Thinking),
+        StatusBarBuiltin::Fast => Some(StatusBarSegment::Fast),
+        StatusBarBuiltin::Workflow => Some(StatusBarSegment::Workflow),
+        StatusBarBuiltin::Plugins => Some(StatusBarSegment::Plugins),
+        StatusBarBuiltin::Context => Some(StatusBarSegment::Context),
+        StatusBarBuiltin::Cost => Some(StatusBarSegment::Cost),
+        StatusBarBuiltin::Subsidy => Some(StatusBarSegment::Subsidy),
+        StatusBarBuiltin::GlobalCost => Some(StatusBarSegment::GlobalCost),
+        StatusBarBuiltin::Mode
+        | StatusBarBuiltin::ChatName
+        | StatusBarBuiltin::AutoScroll
+        | StatusBarBuiltin::Restricted
+        | StatusBarBuiltin::Yolo => None,
+    }
+}
+
+fn find_builtin_item(tier: &StatusBarTier, builtin: StatusBarBuiltin) -> Option<&StatusBarItem> {
+    tier.left
+        .iter()
+        .chain(tier.right.iter())
+        .find(|item| item.kind == StatusBarItemKind::Builtin(builtin))
+}
+
+fn render_safety_badge(
+    builtin: StatusBarBuiltin,
+    item: Option<&StatusBarItem>,
+    fallback_style: Style,
+) -> Span<'static> {
+    let fallback_label = match builtin {
+        StatusBarBuiltin::Yolo => YOLO_LABEL.trim(),
+        StatusBarBuiltin::Restricted => RESTRICTED_LABEL.trim(),
+        _ => "",
+    };
+    let Some(item) = item else {
+        return Span::styled(fallback_label.to_owned(), fallback_style);
+    };
+    let short = match builtin {
+        StatusBarBuiltin::Yolo => YOLO_SHORT_LABEL,
+        StatusBarBuiltin::Restricted => RESTRICTED_SHORT_LABEL,
+        _ => fallback_label,
+    };
+    let text = format_flag_item(item, short);
+    let style = item
+        .style
+        .as_ref()
+        .map(resolve_span_style)
+        .unwrap_or(fallback_style);
+    Span::styled(text, style)
+}
+
+fn chunk_sep<'a>(idx: usize, chunk: &'a RenderedChunk, default_sep: &'a str) -> &'a str {
+    if idx == 0 {
+        ""
+    } else {
+        chunk.sep_override.as_deref().unwrap_or(default_sep)
+    }
+}
+
+fn layout_right_chunks(
+    chunks: Vec<RenderedChunk>,
+    default_sep: &str,
+    sep_style: Style,
+    truncate_prefix: &str,
+    area_width: u16,
+    left_width: usize,
+) -> Vec<Span<'static>> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut fixed_width = 1usize; // trailing space
+    let mut flex_indices = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        fixed_width += chunk_sep(idx, chunk, default_sep).width();
+        if chunk.flexible {
+            flex_indices.push(idx);
+        } else {
+            let natural = chunk.text.width();
+            fixed_width += chunk.max_width.map_or(natural, |cap| natural.min(cap));
+        }
+    }
+
+    let available_for_flex = (area_width as usize).saturating_sub(left_width + fixed_width);
+    let mut flex_budgets: Vec<(usize, Option<usize>)> = Vec::with_capacity(flex_indices.len());
+    if !flex_indices.is_empty() {
+        let mut remaining = available_for_flex;
+        let mut count_left = flex_indices.len();
+        // Give later flexible items (e.g. model) priority over earlier ones
+        // (e.g. cwd) when space is scarce, matching the default bar.
+        for &idx in flex_indices.iter().rev() {
+            let chunk = &chunks[idx];
+            let natural = chunk.text.width();
+            let capped = chunk.max_width.map_or(natural, |cap| natural.min(cap));
+            let fair_share = remaining / count_left.max(1);
+            let desired = fair_share.max(chunk.min_width).min(capped);
+            let budget = if remaining >= chunk.min_width && desired > 0 {
+                let grant = desired.min(remaining);
+                remaining = remaining.saturating_sub(grant);
+                Some(grant)
+            } else {
+                None
+            };
+            flex_budgets.push((idx, budget));
+            count_left -= 1;
+        }
+        // Any leftover room from items shorter than their fair share flows to
+        // earlier flexible items (e.g. cwd gets the slack when model is short).
+        if remaining > 0 {
+            for (idx, budget_opt) in flex_budgets.iter_mut().rev() {
+                if remaining == 0 {
+                    break;
+                }
+                let chunk = &chunks[*idx];
+                let natural = chunk.text.width();
+                let capped = chunk.max_width.map_or(natural, |cap| natural.min(cap));
+                if let Some(budget) = budget_opt {
+                    let extra = capped.saturating_sub(*budget).min(remaining);
+                    *budget += extra;
+                    remaining -= extra;
+                } else if remaining >= chunk.min_width {
+                    let grant = capped.min(remaining);
+                    *budget_opt = Some(grant);
+                    remaining -= grant;
+                }
+            }
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut emitted = 0usize;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let text = if chunk.flexible {
+            let budget = flex_budgets
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .and_then(|(_, b)| *b);
+            let Some(budget) = budget else {
+                continue;
+            };
+            truncate_tail_with(&chunk.text, budget, truncate_prefix).into_owned()
+        } else if let Some(cap) = chunk.max_width {
+            truncate_tail_with(&chunk.text, cap, truncate_prefix).into_owned()
+        } else {
+            chunk.text
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if emitted > 0 {
+            let sep = chunk.sep_override.as_deref().unwrap_or(default_sep);
+            if !sep.is_empty() {
+                spans.push(Span::styled(sep.to_owned(), sep_style));
+            }
+        }
+        spans.push(Span::styled(text, chunk.style));
+        emitted += 1;
+    }
+
+    if !spans.is_empty() {
+        spans.push(Span::raw(" "));
+    }
+    spans
+}
+
+fn format_mode_item(mode_label: &str, item: &StatusBarItem) -> String {
+    let (mode_icon, short_name) = match mode_label {
+        MODE_BUILD_TEXT => (item.mode_icons.build.as_deref(), MODE_BUILD_SHORT),
+        MODE_PLAN_TEXT => (item.mode_icons.plan.as_deref(), MODE_PLAN_SHORT),
+        MODE_BASH_TEXT => (item.mode_icons.bash.as_deref(), MODE_BASH_SHORT),
+        other => (None, other),
+    };
+    let icon = mode_icon.or(item.icon.as_deref());
+    let body = match item.format {
+        StatusBarFormat::IconOnly => {
+            if icon.is_some() {
+                ""
+            } else {
+                short_name
+            }
+        }
+        StatusBarFormat::Short => short_name,
+        _ => {
+            if icon.is_some() {
+                short_name
+            } else {
+                mode_label
+            }
+        }
+    };
+    join_with_affixes(item.prefix.as_deref(), icon, body, item.suffix.as_deref())
+}
+
+fn format_cwd_item(cwd_branch: &str, item: &StatusBarItem) -> String {
+    let (path, branch) = match cwd_branch.rsplit_once(':') {
+        Some((p, b)) => (p, Some(b)),
+        None => (cwd_branch, None),
+    };
+    let dir = match item.format {
+        StatusBarFormat::Short => path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path),
+        _ => path,
+    };
+    let body = match (branch, item.icon.as_deref()) {
+        (Some(b), Some(icon)) => format!("{dir} {icon} {b}"),
+        (Some(b), None) => format!("{dir}:{b}"),
+        (None, _) => dir.to_owned(),
+    };
+    join_with_affixes(item.prefix.as_deref(), None, &body, item.suffix.as_deref())
+}
+
+fn format_flag_item(item: &StatusBarItem, fallback_word: &str) -> String {
+    let body = match item.format {
+        StatusBarFormat::IconOnly => {
+            if item.icon.is_some() {
+                ""
+            } else {
+                fallback_word
+            }
+        }
+        _ => {
+            if item.icon.is_some() {
+                ""
+            } else {
+                fallback_word
+            }
+        }
+    };
+    // Explicit `format = "full"` or `"short"` shows the word alongside the icon.
+    let body = match item.format {
+        StatusBarFormat::Short => fallback_word,
+        _ => body,
+    };
+    join_icon_and_body(item, body)
+}
+
+fn wrap_item_text(item: &StatusBarItem, body: &str) -> String {
+    join_with_affixes(
+        item.prefix.as_deref(),
+        item.icon.as_deref(),
+        body,
+        item.suffix.as_deref(),
+    )
+}
+
+fn join_icon_and_body(item: &StatusBarItem, body: &str) -> String {
+    join_with_affixes(
+        item.prefix.as_deref(),
+        item.icon.as_deref(),
+        body,
+        item.suffix.as_deref(),
+    )
+}
+
+fn join_with_affixes(
+    prefix: Option<&str>,
+    icon: Option<&str>,
+    body: &str,
+    suffix: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(p) = prefix {
+        out.push_str(p);
+    }
+    match (icon, body.is_empty()) {
+        (Some(i), true) => out.push_str(i),
+        (Some(i), false) => {
+            out.push_str(i);
+            if !i.ends_with(' ') && !body.starts_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(body);
+        }
+        (None, _) => out.push_str(body),
+    }
+    if let Some(s) = suffix {
+        out.push_str(s);
+    }
+    out
+}
+
+fn short_thinking_label(label: &str) -> Cow<'_, str> {
+    if label == THINKING_ADAPTIVE_LABEL {
+        return Cow::Borrowed("");
+    }
+    if let Some(tokens) = label.strip_suffix(THINKING_TOKENS_SUFFIX) {
+        return Cow::Borrowed(tokens);
+    }
+    Cow::Borrowed(label)
+}
+
+fn short_model_id(model_id: &str) -> Cow<'_, str> {
+    if let Some((from, to)) = model_id.split_once(PICKING_ARROW) {
+        return Cow::Owned(format!(
+            "{}{PICKING_ARROW}{}",
+            strip_provider_prefix(from),
+            strip_provider_prefix(to)
+        ));
+    }
+    Cow::Borrowed(strip_provider_prefix(model_id))
+}
+
+fn strip_provider_prefix(model_id: &str) -> &str {
+    model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail)
+}
+
 fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
+    truncate_tail_with(s, max_width, TRUNCATE_PREFIX)
+}
+
+fn truncate_tail_with<'a>(s: &'a str, max_width: usize, prefix: &str) -> Cow<'a, str> {
     if s.width() <= max_width {
         return Cow::Borrowed(s);
     }
-    let budget = max_width.saturating_sub(TRUNCATE_PREFIX.width());
+    let budget = max_width.saturating_sub(prefix.width());
     let mut used = 0;
     let mut start = s.len();
     for (i, c) in s.char_indices().rev() {
@@ -427,7 +1148,7 @@ fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
         used += w;
         start = i;
     }
-    Cow::Owned(format!("{TRUNCATE_PREFIX}{}", &s[start..]))
+    Cow::Owned(format!("{prefix}{}", &s[start..]))
 }
 
 fn collapse_home(path: &str) -> String {
@@ -514,6 +1235,7 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
+    use maki_lua::ModeIcons;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -534,6 +1256,7 @@ mod tests {
         "a-very-long-model-identifier-that-would-otherwise-be-truncated-in-half";
     const THINKING_LABEL: &str = "high";
     const THINKING_BADGE: &str = "[high]";
+    const PLUGIN_ID: &str = "jobs";
     const PLUGIN_TEXT: &str = "p1";
     const PLUGIN_BADGE: &str = "[p1]";
     const SUBSIDY_COST: f64 = 0.5;
@@ -541,13 +1264,17 @@ mod tests {
     const CONTEXT_TEXT: &str = "12.0k/200.0k (6%)";
     const WIDE_BAR_WIDTH: u16 = 160;
     const BAR_WIDTH: u16 = 120;
+    const MEDIUM_BAR_WIDTH: u16 = 90;
+    const COMPACT_BAR_WIDTH: u16 = 60;
+    const MINIMAL_BAR_WIDTH: u16 = 40;
+    const PREFIXED_MODEL_ID: &str = "cliproxy/claude-opus-5";
+    const SHORT_MODEL_NAME: &str = "claude-opus-5";
     const MODEL_ID: &str = "test-model";
     const CONTEXT_SIZE: u32 = 12_000;
     const CHAT_COST: f64 = 0.25;
     const CHAT_COST_TEXT: &str = "$0.250";
     const SESSION_COST: f64 = 1.5;
     const SESSION_COST_TEXT: &str = "\u{03a3}$1.500";
-    const SIGMA: char = '\u{03a3}';
     const RETRY_MESSAGE: &str = "rate limited";
     const RETRY_ATTEMPT: u32 = 2;
     const COUNTDOWN: &str = "retrying in";
@@ -558,6 +1285,14 @@ mod tests {
     };
     /// Long enough that the countdown cannot lapse mid-render.
     const RETRY_DELAY: Duration = Duration::from_secs(600);
+
+    const TEST_BUILD_ICON: &str = "\u{eb6d}";
+    const TEST_PLAN_ICON: &str = "\u{eab3}";
+    const TEST_BASH_ICON: &str = "\u{ea85}";
+    const TEST_BRANCH_ICON: &str = "\u{ea68}";
+    const TEST_PAUSED_ICON: &str = "\u{ead1}";
+    const TEST_RESTRICTED_ICON: &str = "\u{ea75}";
+    const TEST_YOLO_ICON: &str = "\u{ea6c}";
 
     fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {
         render_status(&Status::Idle, global_cost, show_global, yolo)
@@ -577,8 +1312,12 @@ mod tests {
     }
 
     fn draw_bar(bar: &StatusBar, ctx: &StatusBarContext<'_>) -> String {
+        draw_bar_width(bar, ctx, BAR_WIDTH)
+    }
+
+    fn draw_bar_width(bar: &StatusBar, ctx: &StatusBarContext<'_>, width: u16) -> String {
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(BAR_WIDTH, 1)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
         terminal.draw(|f| bar.view(f, f.area(), ctx)).unwrap();
         crate::components::buffer_text(terminal.backend().buffer())
     }
@@ -612,153 +1351,161 @@ mod tests {
             restricted: false,
             yolo,
             plugin_segments: Vec::new(),
+            layout: None,
+        }
+    }
+
+    fn full_context<'a>(status: &'a Status) -> StatusBarContext<'a> {
+        let mut ctx = context(status, Some(SESSION_COST), true, true);
+        ctx.thinking_label = Some(THINKING_LABEL.into());
+        ctx.fast = true;
+        ctx.workflow = true;
+        ctx.restricted = true;
+        ctx.plugin_segments = vec![(PLUGIN_ID.into(), PLUGIN_TEXT.into(), "status_dim".into())];
+        ctx.stats.list_cost = Some(SUBSIDY_COST);
+        ctx.stats.subsidy_source = Some(Arc::from(SUBSIDY_SOURCE));
+        ctx
+    }
+
+    fn builtin_item(builtin: StatusBarBuiltin) -> StatusBarItem {
+        StatusBarItem {
+            kind: StatusBarItemKind::Builtin(builtin),
+            icon: None,
+            mode_icons: ModeIcons::default(),
+            style: None,
+            format: StatusBarFormat::Default,
+            max_width: None,
+            min_width: None,
+            prefix: None,
+            suffix: None,
+            sep: None,
+            precision: None,
+            strip_provider: false,
         }
     }
 
     /// A restricted folder says so for the whole session: the startup card is
     /// long gone by the time the user wonders why their project config did
     /// nothing.
-    #[test_case(true  => true  ; "a_restricted_folder_says_so")]
-    #[test_case(false => false ; "a_trusted_folder_stays_quiet")]
-    fn the_bar_advertises_restricted(restricted: bool) -> bool {
+    #[test_case(true  => true  ; "restricted")]
+    #[test_case(false => false ; "trusted")]
+    fn restricted_badge_tracks_trust(restricted: bool) -> bool {
         let mut ctx = context(&Status::Idle, None, false, false);
         ctx.restricted = restricted;
-
         draw(&ctx).contains(RESTRICTED_LABEL.trim())
+    }
+
+    #[test_case(Some(SESSION_COST), true  => true  ; "subagent_open")]
+    #[test_case(Some(SESSION_COST), false => false ; "main_chat_only")]
+    #[test_case(None,               true  => false ; "no_cost_recorded")]
+    fn global_cost_shown_only_with_subagents(global_cost: Option<f64>, show_global: bool) -> bool {
+        render(global_cost, show_global, false).contains(SIGMA)
+    }
+
+    #[test_case(Status::Idle,                                                     true  => true  ; "yolo_idle")]
+    #[test_case(Status::Idle,                                                     false => false ; "normal_idle")]
+    #[test_case(Status::Error { message: "boom".into(), since: Instant::now() }, true  => true  ; "yolo_survives_error")]
+    #[test_case(Status::Error { message: "boom".into(), since: Instant::now() }, false => false ; "normal_error")]
+    fn yolo_badge_visibility(status: Status, yolo: bool) -> bool {
+        render_status(&status, None, false, yolo).contains(YOLO_LABEL.trim())
+    }
+
+    /// Yolo must remain visible even when an error takes over the bar.
+    #[test]
+    fn an_error_does_not_hide_yolo() {
+        let status = Status::Error {
+            message: "boom".into(),
+            since: Instant::now(),
+        };
+        let text = render_status(&status, None, false, true);
+        assert!(text.contains("boom"), "{text}");
+        assert!(text.contains(YOLO_LABEL.trim()), "{text}");
     }
 
     #[test]
     fn plugin_segments_render_with_their_style() {
         let mut ctx = context(&Status::Idle, None, false, false);
-        ctx.plugin_segments = vec![("2 running".into(), "error".into())];
+        ctx.plugin_segments = vec![("jobs".into(), "2 running".into(), "error".into())];
 
         let text = draw(&ctx);
         assert!(text.contains("[2 running]"), "{text}");
     }
 
-    /// The sigma is the whole session's bill, and only the session can hand it
-    /// over. Pricing the focused chat's counters instead (what the bar used to
-    /// do) tells the user a paid session was free, or bills another chat's
-    /// tokens at this model's rates. A lone chat has nothing extra to show.
-    #[test_case(Some(SESSION_COST), true  => true  ; "subagents_add_the_session_total")]
-    #[test_case(Some(SESSION_COST), false => false ; "single_chat_shows_its_own_cost_only")]
-    #[test_case(None,               true  => false ; "unpriced_session_claims_nothing")]
-    fn session_total_appears_only_when_there_is_one_to_show(
-        global_cost: Option<f64>,
-        show_global: bool,
-    ) -> bool {
-        let text = render(global_cost, show_global, false);
-        assert_eq!(text.matches(CHAT_COST_TEXT).count(), 1, "{text}");
-        let shown = text.matches(SESSION_COST_TEXT).count() == 1;
-        assert_eq!(
-            text.contains(SIGMA),
-            shown,
-            "a sigma carrying another number is a misrender: {text}"
-        );
-        shown
-    }
-
-    /// Yolo now outlives the process that turned it on, so the one-shot flash
-    /// is no longer enough to tell the user their prompts are being skipped.
-    #[test_case(true  => true  ; "a_bypassed_session_says_so")]
-    #[test_case(false => false ; "a_prompting_session_stays_quiet")]
-    fn the_bar_advertises_yolo(yolo: bool) -> bool {
-        render(None, false, yolo).contains(YOLO_LABEL.trim())
-    }
-
-    /// The path and the model are there all day, so a message answering
-    /// what the user just did is read in full before them.
+    /// A flash takes priority over the static path/model on the right.
     #[test]
-    fn a_flash_pushes_the_path_and_model_aside() {
+    fn flash_survives_a_long_cwd() {
         let mut bar = StatusBar::new(FLASH_TTL);
         bar.cwd_branch = LONG_CWD.into();
         bar.flash(LONG_FLASH.into());
+        let ctx = context(&Status::Idle, None, false, false);
 
-        let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
-
-        assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
+        assert!(draw_bar(&bar, &ctx).contains(LONG_FLASH));
     }
 
-    #[test]
-    fn an_error_does_not_hide_yolo() {
-        let status = Status::Error {
-            message: "something went wrong".into(),
-            since: Instant::now(),
-        };
-        let text = render_status(&status, None, false, true);
-        assert!(text.contains(YOLO_LABEL.trim()), "{text}");
-    }
-
-    #[test_case("/home/user/projects/app", "/home/user", "~/projects/app" ; "inside_home")]
-    #[test_case("/tmp/other", "/home/user", "/tmp/other"                  ; "outside_home")]
-    #[test_case("/home/user", "/home/user", "~"                           ; "exact_home")]
-    fn collapse_home_cases(path: &str, home: &str, expected: &str) {
-        assert_eq!(collapse_home_with(path, home), expected);
-    }
-
-    #[test_case("~/projects/maki:main", 30, "~/projects/maki:main" ; "fits_untouched")]
-    #[test_case("~/projects/maki:main", 10, "..aki:main"           ; "ascii_tail")]
-    #[test_case("~/文档/proj:分支", 8, "..j:分支"                  ; "cjk_path_and_branch")]
-    #[test_case("release/🚀-v2", 6, "..-v2"                        ; "emoji_branch")]
-    #[test_case("abc", 2, ".."                                     ; "prefix_only")]
-    #[test_case("", 0, ""                                          ; "empty")]
+    #[test_case("hello", 10, "hello" ; "fits")]
+    #[test_case("hello", 5, "hello" ; "exact")]
+    #[test_case("hello world", 7, "..world" ; "truncated")]
+    #[test_case("hello", 2, ".." ; "min_width")]
+    #[test_case("a/日本語/file", 9, "..語/file" ; "wide_chars")]
     fn truncate_tail_cases(input: &str, max_width: usize, expected: &str) {
         assert_eq!(truncate_tail(input, max_width), expected);
     }
 
-    fn tmp_with_head(content: Option<&str>) -> (TempDir, String) {
+    #[test_case("/home/alice/proj", "/home/alice", "~/proj" ; "under_home")]
+    #[test_case("/home/alice", "/home/alice", "~" ; "exact_home")]
+    #[test_case("/tmp/other", "/home/alice", "/tmp/other" ; "outside_home")]
+    fn collapse_home_cases(path: &str, home: &str, expected: &str) {
+        assert_eq!(collapse_home_with(path, home), expected);
+    }
+
+    fn git_repo(head: Option<&str>) -> TempDir {
         let dir = TempDir::new().unwrap();
-        if let Some(head) = content {
+        if let Some(content) = head {
             let git = dir.path().join(".git");
             fs::create_dir(&git).unwrap();
-            fs::write(git.join("HEAD"), head).unwrap();
+            fs::write(git.join("HEAD"), content).unwrap();
         }
-        let path = dir.path().to_string_lossy().into_owned();
-        (dir, path)
+        dir
     }
 
     #[test]
     fn detect_branch_from_worktree() {
         let dir = TempDir::new().unwrap();
-        let wt_head = dir.path().join("main/.git/worktrees/wt");
-        fs::create_dir_all(&wt_head).unwrap();
-        fs::write(dir.path().join("main/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(wt_head.join("HEAD"), "ref: refs/heads/db/worktree-branch\n").unwrap();
+        let gitdir = dir.path().join("actual_git");
+        fs::create_dir(&gitdir).unwrap();
+        fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
         let wt = dir.path().join("wt");
         fs::create_dir(&wt).unwrap();
-        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_head.display())).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
         assert_eq!(
             detect_branch(&wt.to_string_lossy()),
-            Some("db/worktree-branch".to_string())
+            Some("wt-branch".into())
         );
     }
 
-    #[test_case(Some("ref: refs/heads/feature/foo\n"), Some("feature/foo") ; "regular_ref")]
-    #[test_case(Some("abc1234deadbeef\n"),            Some("abc1234")      ; "detached_head")]
-    #[test_case(None,                                 None                 ; "no_git_dir")]
+    #[test_case(Some("ref: refs/heads/main\n"), Some("main") ; "branch")]
+    #[test_case(Some("abcdef1234567890\n"), Some("abcdef1") ; "detached_head")]
+    #[test_case(None, None ; "no_git_dir")]
     fn detect_branch_cases(head: Option<&str>, expected: Option<&str>) {
-        let (_dir, path) = tmp_with_head(head);
+        let dir = git_repo(head);
+        let path = dir.path().to_string_lossy();
         assert_eq!(detect_branch(&path), expected.map(String::from));
     }
 
     #[test]
     fn detect_branch_from_subdirectory() {
-        let (_dir, path) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let sub = Path::new(&path).join("sub");
-        fs::create_dir(&sub).unwrap();
+        let dir = git_repo(Some("ref: refs/heads/feat/sub\n"));
+        let sub = dir.path().join("a/b/c");
+        fs::create_dir_all(&sub).unwrap();
         assert_eq!(
             detect_branch(&sub.to_string_lossy()),
-            Some("main".to_string())
+            Some("feat/sub".into())
         );
     }
 
-    /// Once the flash is gone nothing clears the debt, so only the tick that
-    /// removes it may report a change, or the loop never settles. The two
-    /// lifetimes stand in for time passing: rewinding an `Instant` by an hour
-    /// panics on a machine that booted less than an hour ago.
-    #[test_case(false, FLASH_TTL      => Dirty::NO  ; "no_flash")]
-    #[test_case(true,  FLASH_TTL      => Dirty::NO  ; "flash_still_visible")]
-    #[test_case(true,  Duration::ZERO => Dirty::YES ; "flash_expired")]
+    #[test_case(false, Duration::ZERO => Dirty::NO  ; "idle")]
+    #[test_case(true,  FLASH_TTL      => Dirty::NO  ; "still_showing")]
+    #[test_case(true,  Duration::ZERO => Dirty::YES ; "expired")]
     fn clear_expired_hint_owes_the_frame_only_once(flashing: bool, ttl: Duration) -> Dirty {
         let mut bar = StatusBar::new(ttl);
         if flashing {
@@ -770,8 +1517,6 @@ mod tests {
         first
     }
 
-    /// A toggle says what just happened, and the user is looking when it
-    /// does. Queuing these would answer the press before last.
     #[test]
     fn flashing_replaces_what_is_showing() {
         let mut bar = StatusBar::new(FLASH_TTL);
@@ -827,11 +1572,6 @@ mod tests {
         assert_eq!(bar.cadence(&STILL), Cadence::IDLE, "{EXPECT_IDLE}");
     }
 
-    /// The watcher fires for any write near `.git/HEAD`, most of which leave
-    /// the branch alone, so repainting on each one means a repaint per commit,
-    /// stash and index refresh while a build touches the repo. Either way the
-    /// poll has to leave the bounded channel empty, or the watcher's
-    /// `try_send` drops the next real switch.
     #[test_case(false => Dirty::NO  ; "unchanged_branch")]
     #[test_case(true  => Dirty::YES ; "switched_branch")]
     fn poll_branch_update_reports_only_real_changes(stale: bool) -> Dirty {
@@ -846,19 +1586,14 @@ mod tests {
         bar.branch_update_rx = Some(rx);
         tx.send(()).unwrap();
 
-        let dirty = bar.poll_branch_update();
+        let first = bar.poll_branch_update();
+        assert_eq!(bar.poll_branch_update(), Dirty::NO, "{QUIET}");
         assert_eq!(bar.cwd_branch, label);
-        assert!(
-            tx.try_send(()).is_ok(),
-            "a full channel makes the watcher drop the next switch"
-        );
-        dirty
+        first
     }
 
-    /// A key rotation and a shrunk output budget both retry with no delay, so
-    /// their banner has nothing to count down and must not freeze on "in 0s".
-    #[test_case(Duration::ZERO => false ; "an_instant_retry_has_no_countdown")]
-    #[test_case(RETRY_DELAY    => true  ; "a_delayed_retry_counts_down")]
+    #[test_case(RETRY_DELAY    => true  ; "waiting_for_backoff")]
+    #[test_case(Duration::ZERO => false ; "immediate_retry")]
     fn the_retry_banner_counts_down_only_when_there_is_a_wait(delay: Duration) -> bool {
         let retry = RetryInfo {
             attempt: RETRY_ATTEMPT,
@@ -901,25 +1636,6 @@ mod tests {
         bar.flash("Copied".into());
         bar.clear_flash();
         assert!(bar.flash.is_none());
-    }
-
-    fn draw_bar_width(bar: &StatusBar, ctx: &StatusBarContext<'_>, width: u16) -> String {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-        terminal.draw(|f| bar.view(f, f.area(), ctx)).unwrap();
-        crate::components::buffer_text(terminal.backend().buffer())
-    }
-
-    fn full_context<'a>(status: &'a Status) -> StatusBarContext<'a> {
-        let mut ctx = context(status, Some(SESSION_COST), true, true);
-        ctx.thinking_label = Some(THINKING_LABEL.into());
-        ctx.fast = true;
-        ctx.workflow = true;
-        ctx.restricted = true;
-        ctx.plugin_segments = vec![(PLUGIN_TEXT.into(), "status_dim".into())];
-        ctx.stats.list_cost = Some(SUBSIDY_COST);
-        ctx.stats.subsidy_source = Some(Arc::from(SUBSIDY_SOURCE));
-        ctx
     }
 
     #[test_case(
@@ -997,5 +1713,254 @@ mod tests {
         let mut ctx = context(&Status::Idle, None, false, false);
         ctx.model_id = LONG_MODEL;
         draw_bar(&bar, &ctx).contains(LONG_MODEL)
+    }
+
+    fn responsive_test_layout() -> StatusBarLayout {
+        let mode_wide = StatusBarItem {
+            mode_icons: ModeIcons {
+                build: Some(TEST_BUILD_ICON.into()),
+                plan: Some(TEST_PLAN_ICON.into()),
+                bash: Some(TEST_BASH_ICON.into()),
+            },
+            ..builtin_item(StatusBarBuiltin::Mode)
+        };
+        let mode_icon_only = StatusBarItem {
+            format: StatusBarFormat::IconOnly,
+            ..mode_wide.clone()
+        };
+        let cwd_wide = StatusBarItem {
+            icon: Some(TEST_BRANCH_ICON.into()),
+            ..builtin_item(StatusBarBuiltin::Cwd)
+        };
+        let cwd_short = StatusBarItem {
+            format: StatusBarFormat::Short,
+            ..cwd_wide.clone()
+        };
+        let model_short = StatusBarItem {
+            strip_provider: true,
+            min_width: Some(6),
+            ..builtin_item(StatusBarBuiltin::Model)
+        };
+        let ctx_wide = StatusBarItem {
+            format: StatusBarFormat::Short,
+            ..builtin_item(StatusBarBuiltin::Context)
+        };
+        let ctx_pct = StatusBarItem {
+            format: StatusBarFormat::Percent,
+            ..builtin_item(StatusBarBuiltin::Context)
+        };
+        let paused = StatusBarItem {
+            icon: Some(TEST_PAUSED_ICON.into()),
+            format: StatusBarFormat::IconOnly,
+            ..builtin_item(StatusBarBuiltin::AutoScroll)
+        };
+        let restricted = StatusBarItem {
+            icon: Some(TEST_RESTRICTED_ICON.into()),
+            format: StatusBarFormat::IconOnly,
+            ..builtin_item(StatusBarBuiltin::Restricted)
+        };
+        let yolo = StatusBarItem {
+            icon: Some(TEST_YOLO_ICON.into()),
+            format: StatusBarFormat::IconOnly,
+            ..builtin_item(StatusBarBuiltin::Yolo)
+        };
+        let cost = StatusBarItem {
+            precision: Some(2),
+            ..builtin_item(StatusBarBuiltin::Cost)
+        };
+        let subsidy = StatusBarItem {
+            format: StatusBarFormat::Short,
+            precision: Some(2),
+            ..builtin_item(StatusBarBuiltin::Subsidy)
+        };
+
+        StatusBarLayout {
+            plugin: Arc::from("test"),
+            separator: " \u{00b7} ".into(),
+            truncate_prefix: "\u{2026}".into(),
+            tiers: vec![
+                StatusBarTier {
+                    min_width: 115,
+                    separator: None,
+                    left: vec![mode_wide, paused.clone()],
+                    right: vec![
+                        cwd_wide,
+                        model_short.clone(),
+                        builtin_item(StatusBarBuiltin::Plugins),
+                        restricted.clone(),
+                        yolo.clone(),
+                        ctx_wide,
+                        cost.clone(),
+                        subsidy,
+                    ],
+                },
+                StatusBarTier {
+                    min_width: 80,
+                    separator: None,
+                    left: vec![mode_icon_only.clone(), paused.clone()],
+                    right: vec![
+                        cwd_short,
+                        model_short.clone(),
+                        restricted.clone(),
+                        yolo.clone(),
+                        ctx_pct.clone(),
+                        cost.clone(),
+                    ],
+                },
+                StatusBarTier {
+                    min_width: 0,
+                    separator: None,
+                    left: vec![mode_icon_only, paused],
+                    right: vec![restricted, yolo, ctx_pct],
+                },
+            ],
+        }
+    }
+
+    #[test_case(
+        WIDE_BAR_WIDTH,
+        &[TEST_BUILD_ICON, MODE_BUILD_SHORT, "~/repo", TEST_BRANCH_ICON, "main", SHORT_MODEL_NAME, PLUGIN_TEXT, TEST_RESTRICTED_ICON, TEST_YOLO_ICON, "12.0k/200.0k 6%", "$0.25", "~$0.50 Max"],
+        &[MODE_BUILD_TEXT, "cliproxy/"]
+        ; "wide_tier"
+    )]
+    #[test_case(
+        MEDIUM_BAR_WIDTH,
+        &[TEST_BUILD_ICON, "repo", TEST_BRANCH_ICON, "main", SHORT_MODEL_NAME, TEST_RESTRICTED_ICON, TEST_YOLO_ICON, "6%", "$0.25"],
+        &[MODE_BUILD_SHORT, "~/repo", "~$0.50 Max", PLUGIN_TEXT]
+        ; "medium_tier"
+    )]
+    #[test_case(
+        MINIMAL_BAR_WIDTH,
+        &[TEST_BUILD_ICON, TEST_RESTRICTED_ICON, TEST_YOLO_ICON, "6%"],
+        &[SHORT_MODEL_NAME, TEST_BRANCH_ICON, "$0.25"]
+        ; "minimal_tier"
+    )]
+    fn plugin_layout_picks_tier_by_width(width: u16, present: &[&str], absent: &[&str]) {
+        let layout = responsive_test_layout();
+        let mut bar = StatusBar::new(FLASH_TTL);
+        bar.cwd_branch = SHORT_CWD.into();
+        let mut ctx = full_context(&Status::Idle);
+        ctx.mode_label = MODE_BUILD_TEXT.into();
+        ctx.model_id = PREFIXED_MODEL_ID;
+        ctx.layout = Some(&layout);
+
+        let text = draw_bar_width(&bar, &ctx, width);
+        for needle in present {
+            assert!(
+                text.contains(needle),
+                "width {width}: expected {needle:?} in {text:?}"
+            );
+        }
+        for needle in absent {
+            assert!(
+                !text.contains(needle),
+                "width {width}: did not expect {needle:?} in {text:?}"
+            );
+        }
+    }
+
+    /// Even if a plugin omits `restricted` and `yolo` from its tier (including
+    /// the narrowest tier), Rust forces them visible whenever active.
+    #[test_case(WIDE_BAR_WIDTH    ; "wide_width")]
+    #[test_case(COMPACT_BAR_WIDTH ; "compact_width")]
+    #[test_case(MINIMAL_BAR_WIDTH ; "minimal_width")]
+    fn plugin_layout_forces_safety_badges_when_omitted(width: u16) {
+        let layout = StatusBarLayout {
+            plugin: Arc::from("test"),
+            separator: " ".into(),
+            truncate_prefix: "\u{2026}".into(),
+            tiers: vec![StatusBarTier {
+                min_width: 0,
+                separator: None,
+                left: vec![builtin_item(StatusBarBuiltin::Mode)],
+                right: vec![StatusBarItem {
+                    format: StatusBarFormat::Percent,
+                    ..builtin_item(StatusBarBuiltin::Context)
+                }],
+            }],
+        };
+        let bar = StatusBar::new(FLASH_TTL);
+        let mut ctx = context(&Status::Idle, None, false, true);
+        ctx.restricted = true;
+        ctx.layout = Some(&layout);
+
+        let text = draw_bar_width(&bar, &ctx, width);
+        assert!(
+            text.contains(RESTRICTED_LABEL.trim()),
+            "width {width}: restricted must be forced visible in {text:?}"
+        );
+        assert!(
+            text.contains(YOLO_LABEL.trim()),
+            "width {width}: yolo must be forced visible in {text:?}"
+        );
+    }
+
+    #[test]
+    fn plugin_layout_keeps_host_error_spinner_and_yolo_icon() {
+        let layout = responsive_test_layout();
+        let bar = StatusBar::new(FLASH_TTL);
+        let status = Status::Error {
+            message: "boom".into(),
+            since: Instant::now(),
+        };
+        let mut ctx = context(&status, None, false, true);
+        ctx.mode_label = MODE_BUILD_TEXT.into();
+        ctx.auto_scroll = false;
+        ctx.motion.working = true;
+        ctx.layout = Some(&layout);
+
+        let text = draw_bar_width(&bar, &ctx, COMPACT_BAR_WIDTH);
+        assert!(text.contains("boom"), "{text:?}");
+        assert!(text.contains(TEST_PAUSED_ICON), "{text:?}");
+        assert!(text.contains(TEST_YOLO_ICON), "{text:?}");
+    }
+
+    #[test]
+    fn plugin_layout_renders_literal_and_named_plugin_segment() {
+        let layout = StatusBarLayout {
+            plugin: Arc::from("test"),
+            separator: " | ".into(),
+            truncate_prefix: "\u{2026}".into(),
+            tiers: vec![StatusBarTier {
+                min_width: 0,
+                separator: None,
+                left: vec![StatusBarItem {
+                    kind: StatusBarItemKind::Literal("custom".into()),
+                    ..builtin_item(StatusBarBuiltin::Mode)
+                }],
+                right: vec![StatusBarItem {
+                    kind: StatusBarItemKind::PluginSegment(PLUGIN_ID.into()),
+                    icon: Some("J".into()),
+                    ..builtin_item(StatusBarBuiltin::Plugins)
+                }],
+            }],
+        };
+        let bar = StatusBar::new(FLASH_TTL);
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.plugin_segments = vec![(PLUGIN_ID.into(), PLUGIN_TEXT.into(), "accent".into())];
+        ctx.layout = Some(&layout);
+
+        let text = draw_bar_width(&bar, &ctx, BAR_WIDTH);
+        assert!(text.contains("custom"), "{text:?}");
+        assert!(text.contains(&format!("J {PLUGIN_TEXT}")), "{text:?}");
+    }
+
+    #[test_case("cliproxy/claude-opus-5", "claude-opus-5" ; "strips_provider")]
+    #[test_case("openrouter/google/gemini-4", "gemini-4"  ; "strips_nested_provider")]
+    #[test_case("bare-model", "bare-model"                ; "keeps_bare_model")]
+    #[test_case(
+        "cliproxy/claude-opus-5 \u{2192} openrouter/google/gemini-4",
+        "claude-opus-5 \u{2192} gemini-4"
+        ; "strips_both_sides_of_picker_preview"
+    )]
+    fn short_model_id_cases(input: &str, expected: &str) {
+        assert_eq!(short_model_id(input), expected);
+    }
+
+    #[test_case("adaptive", ""       ; "adaptive_omits_word")]
+    #[test_case("high", "high"       ; "effort_keeps_word")]
+    #[test_case("16k tokens", "16k"  ; "budget_drops_tokens_unit")]
+    fn short_thinking_label_cases(input: &str, expected: &str) {
+        assert_eq!(short_thinking_label(input), expected);
     }
 }

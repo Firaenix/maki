@@ -382,6 +382,7 @@ macro_rules! named_styles {
 
 named_styles!(t => {
     "dim" | "tool_dim" => t.tool_dim,
+    "status_dim" => t.status_dim,
     "path" | "tool_path" => t.tool_path,
     "tool" => t.tool,
     "tool_prefix" => t.tool_prefix,

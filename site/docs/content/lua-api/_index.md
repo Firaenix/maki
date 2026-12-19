@@ -8853,6 +8853,59 @@ maki.ui.status_segment({ id = "jobs", remove = true })
 maki.ui.status_segment(nil) -- remove all of this plugin's
 ```
 
+---
+
+### `maki.ui.status_bar()` {#maki-ui-status_bar}
+
+```lua
+maki.ui.status_bar({layout?})
+```
+
+Configures the bottom status bar layout from declarative width tiers, or
+restores the built-in text bar when called with `nil`.
+
+The host evaluates the layout synchronously on every frame, picking the
+widest tier whose `min_width` fits the terminal width. The spinner, error
+banner, retry banner, and flash messages remain host-owned. Safety badges
+(`restricted` and `yolo`) are always shown when active even if the active
+tier omits them. Calling `maki.ui.status_bar(nil)` or unloading the plugin
+that set the layout restores the built-in text status bar.
+
+Each tier has `min_width` (integer, default `0`), optional `separator`
+(string), `left` (list of items), and `right` (list of items). An item is
+either a built-in segment name string or a table with one of:
+
+- `kind` (string): built-in segment (`"mode"`, `"chat_name"`,
+  `"auto_scroll"`, `"cwd"`, `"model"`, `"thinking"`, `"fast"`,
+  `"workflow"`, `"restricted"`, `"yolo"`, `"plugins"`, `"context"`,
+  `"cost"`, `"subsidy"`, `"global_cost"`).
+- `text` (string): literal text.
+- `id` (string): one segment registered with `maki.ui.status_segment`.
+
+Table items also accept `icon` (string), `icons` (`{ build, plan, bash }`
+for `"mode"`), `style` (theme style name or inline `{ fg, bg, bold, ... }`),
+`format` (`"default"`, `"full"`, `"icon_only"`, `"short"`, `"percent"`,
+`"tokens"`), `max_width` (integer), `min_width` (integer), `prefix`
+(string), `suffix` (string), `sep` (string), `precision` (integer 0 to 4),
+and `strip_provider` (boolean).
+
+**Parameters:**
+
+- `{layout?}` (`table|nil`) Declarative layout table with `tiers`, optional `separator`, and optional `truncate_prefix`, or `nil` to reset.
+
+**Example:**
+
+```lua
+maki.ui.status_bar({
+  separator = " · ",
+  tiers = {
+    { min_width = 80, left = { "mode" }, right = { "cwd", "model", "context", "cost" } },
+    { min_width = 0, left = { "mode" }, right = { { kind = "context", format = "percent" } } },
+  },
+})
+maki.ui.status_bar(nil)
+```
+
 
 ## maki.ui.Win {#maki-ui-Win}
 
