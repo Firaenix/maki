@@ -219,9 +219,9 @@ impl AgentHandles {
         // the last old `QueueSender` alive and the old loop parks on its notify receiver forever.
         self.apply_to_app(app);
         // The first restored prompt can start a run at once, and that run
-        // has to drain the lost notices with it.
+        // has to drain the restored notices with it.
         if reason == Respawn::Load {
-            app.restore_lost_background();
+            app.restore_background();
         }
         app.flush_restored_queue();
         old.cancel_all();

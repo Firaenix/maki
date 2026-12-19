@@ -1,7 +1,8 @@
-use std::future::Future;
+use std::future::{Future, pending};
 use std::iter;
 use std::mem;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
@@ -42,8 +43,8 @@ use crate::{
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const UNREPORTED_HEAD: &str = "background task result(s) never reached the model before";
-const UNREPORTED_TAIL: &str = "Tasks still running are stopped, and resuming this session \
-     tells the model their results are lost.";
+const UNREPORTED_TAIL: &str = "Tasks still running are stopped. Resuming this session hands \
+     the model the results that came in and tells it the rest are lost.";
 const LAPSED_CAUSE: &str = "--background-timeout ran out";
 const STOPPED_CAUSE: &str = "the session stopped";
 const FAILED_CAUSE: &str = "the last run failed";
@@ -54,7 +55,8 @@ const SWITCH_FAILED: &str = "Could not switch to";
 pub enum BackgroundMode {
     /// No seed is published, so nothing can move and every call blocks.
     Blocking,
-    /// Results ride the next prompt. Closing the session stops the work.
+    /// Results ride the next prompt, or wake a turn the host asked for with
+    /// [`SessionInput::Wake`]. Closing the session stops the work.
     Detached,
     /// Like [`Self::Detached`], and once the input ends the session stays up
     /// to this long, running a turn for each result that wakes it.
@@ -72,12 +74,13 @@ impl BackgroundMode {
     }
 }
 
-/// Registered before the first run, so the receipts a stored session left
-/// unsettled come back as lost notices that run reads.
+/// Registered before the first run, so that run reads what a stored session
+/// left unsettled: each result that had come in, and a lost notice for the
+/// rest.
 fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
     let mailbox = SessionMailbox::register(resumed.id.id());
     if let Some(session) = &resumed.session {
-        mailbox.restore_lost(&session.meta.pending_background, session.messages());
+        mailbox.restore(&session.meta, session.messages());
     }
     mailbox
 }
@@ -147,9 +150,24 @@ impl KeepAlive {
     }
 
     fn follow(&mut self, input: &AgentInput) {
-        if self.wait.is_some() {
-            self.next = AfterInput::Wake(woken_input(input));
-        }
+        self.next = AfterInput::Wake(woken_input(input));
+    }
+
+    /// Whether a wake has a run's settings to go by: not before the first
+    /// run, and not after a failed one.
+    fn wakes(&self) -> bool {
+        matches!(self.next, AfterInput::Wake(_))
+    }
+
+    /// A turn on `notices` under the last run's settings, see [`Self::wakes`].
+    fn woken(&self, notices: Vec<Message>) -> Option<AgentInput> {
+        let AfterInput::Wake(like) = &self.next else {
+            return None;
+        };
+        Some(AgentInput {
+            preamble: notices,
+            ..woken_input(like)
+        })
     }
 
     /// Nobody is left to retry a run that failed once the input ends, and a
@@ -198,6 +216,7 @@ impl KeepAlive {
     /// runs at a lapse dies with the process, and the session meta keeps its
     /// receipts.
     async fn next_input(&mut self) -> Option<AgentInput> {
+        self.wait?;
         let mut input = match mem::replace(&mut self.next, AfterInput::End) {
             AfterInput::End => return None,
             AfterInput::Fail => {
@@ -211,9 +230,59 @@ impl KeepAlive {
     }
 }
 
+/// A [`SessionInput::Wake`] the session has not answered yet.
+struct Hold {
+    input: InputId,
+    deadline: Instant,
+    unwoken: oneshot::Sender<Unwoken>,
+}
+
+impl Hold {
+    fn end(self, unwoken: Unwoken) {
+        let _ = self.unwoken.send(unwoken);
+    }
+}
+
+/// The notices of the wake `hold` waits for. Pending while nothing is held.
+/// A cancel wins over a lapse, and both win over a wake that is ready in the
+/// same poll, so no notice is taken for a turn that would not run.
+async fn wake_held(
+    hold: Option<&Hold>,
+    mailbox: &SessionMailbox,
+    cancels: &mut watch::Receiver<InputId>,
+) -> Result<Vec<Message>, Unwoken> {
+    let Some(hold) = hold else {
+        return pending().await;
+    };
+    // Checked against the clock first, since the timer only reports a
+    // deadline already behind us after a trip through the driver.
+    let lapsed = async {
+        if Instant::now() < hold.deadline {
+            sleep_until(hold.deadline.into()).await;
+        }
+    };
+    // A host that dropped its canceller can no longer cancel.
+    let cancelled = async {
+        if cancels
+            .wait_for(|covered| *covered >= hold.input)
+            .await
+            .is_err()
+        {
+            pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(Unwoken::Cancelled),
+        () = lapsed => Err(Unwoken::Idle),
+        wake = mailbox.next_wake() => wake.ok_or(Unwoken::Idle),
+    }
+}
+
 enum Next {
     Prompt(InputId, AgentInput),
-    Woken(AgentInput),
+    /// With the [`SessionInput::Wake`] that asked for it, when one did.
+    Woken(Option<InputId>, AgentInput),
     /// A host's `/compact`, with its guidance.
     Compact(InputId, Option<String>),
     /// A plugin's request, which answers no input.
@@ -227,11 +296,20 @@ impl Next {
                 input: *input,
                 text: agent_input.message.clone(),
             },
-            Self::Woken(agent_input) => RunOrigin::Woken {
+            Self::Woken(_, agent_input) => RunOrigin::Woken {
                 text: agent_input.message.clone(),
             },
             Self::Compact(input, _) => RunOrigin::Compact { input: *input },
             Self::Requested(_) => RunOrigin::Requested,
+        }
+    }
+
+    /// The host input a cancel has to cover to end this run.
+    fn input(&self) -> Option<InputId> {
+        match self {
+            Self::Prompt(input, _) | Self::Compact(input, _) => Some(*input),
+            Self::Woken(input, _) => *input,
+            Self::Requested(_) => None,
         }
     }
 
@@ -240,14 +318,14 @@ impl Next {
     /// error. Woken notices are already out of the mailbox, so skipping the
     /// turn loses them.
     fn survives_failed_switch(&self) -> bool {
-        matches!(self, Self::Woken(_))
+        matches!(self, Self::Woken(..))
     }
 
     fn into_work(self) -> Work {
         match self {
             Self::Compact(_, guidance) => Work::Compact(CompactTrigger::Manual(guidance)),
             Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request)),
-            Self::Prompt(_, input) | Self::Woken(input) => Work::Turn(input),
+            Self::Prompt(_, input) | Self::Woken(_, input) => Work::Turn(input),
         }
     }
 }
@@ -262,16 +340,27 @@ enum Work {
 struct Inputs {
     host: UnboundedReceiver<(InputId, SessionInput)>,
     modes: UnboundedReceiver<AgentMode>,
+    cancels: watch::Receiver<InputId>,
     keep_alive: KeepAlive,
+    hold: Option<Hold>,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,
 }
 
+/// What [`Inputs::next`] woke up for while the host can still send.
+enum Asked {
+    Host(InputId, SessionInput),
+    Requested(CompactRequest),
+    Woken(Result<Vec<Message>, Unwoken>),
+    Closed,
+}
+
 impl Inputs {
-    /// While prompts can come, results ride them and nothing wakes a turn.
-    /// Once they end, the keep-alive wakes turns, in the mode the host last
-    /// switched to. Every prompt carries the mode current when it was sent,
-    /// so the last switch is never older than the last prompt.
+    /// While prompts can come, results ride them, and only a host's
+    /// [`SessionInput::Wake`] lets one wake a turn. Once they end, the
+    /// keep-alive wakes turns. Both run in the mode the host last switched
+    /// to. Every prompt carries the mode current when it was sent, so the
+    /// last switch is never older than the last prompt.
     ///
     /// While prompts can come, a plugin's compaction request runs as soon as
     /// it is queued, after any input the host already sent. A request queued
@@ -284,22 +373,12 @@ impl Inputs {
     async fn next(&mut self) -> Option<Next> {
         let stop = self.stop.clone();
         let next = async {
-            let asked = tokio::select! {
-                biased;
-                asked = self.host.recv() => asked.map(|(id, asked)| match asked {
-                    SessionInput::Prompt(input) => Next::Prompt(id, input),
-                    SessionInput::Compact(guidance) => Next::Compact(id, guidance),
-                }),
-                request = self.keep_alive.mailbox.next_compact() => Some(Next::Requested(request)),
-            };
-            if asked.is_some() {
-                return asked;
+            if let Some(asked) = self.next_asked().await {
+                return Some(asked);
             }
-            if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last() {
-                self.keep_alive.switch_mode(mode);
-            }
+            self.adopt_mode();
             match self.keep_alive.next_input().await {
-                Some(woken) => Some(Next::Woken(woken)),
+                Some(woken) => Some(Next::Woken(None, woken)),
                 None => self
                     .keep_alive
                     .mailbox
@@ -318,10 +397,97 @@ impl Inputs {
         next
     }
 
+    /// `None` once the host can send no more. A wake that ends without a
+    /// turn answers its host and the wait goes on.
+    async fn next_asked(&mut self) -> Option<Next> {
+        loop {
+            // No turn could run on the notices before the first run or after
+            // a failed one, so none are taken.
+            if !self.keep_alive.wakes() {
+                self.end_hold(Unwoken::Idle);
+            }
+            let mailbox = &self.keep_alive.mailbox;
+            let asked = tokio::select! {
+                biased;
+                asked = self.host.recv() => {
+                    asked.map_or(Asked::Closed, |(id, asked)| Asked::Host(id, asked))
+                }
+                request = mailbox.next_compact() => Asked::Requested(request),
+                woken = wake_held(self.hold.as_ref(), mailbox, &mut self.cancels) => {
+                    Asked::Woken(woken)
+                }
+            };
+            match asked {
+                Asked::Host(id, asked) => {
+                    self.end_hold(Unwoken::Idle);
+                    match asked {
+                        SessionInput::Prompt(input) => return Some(Next::Prompt(id, input)),
+                        SessionInput::Compact(guidance) => {
+                            return Some(Next::Compact(id, guidance));
+                        }
+                        SessionInput::Wake { deadline, unwoken } => {
+                            self.hold = Some(Hold {
+                                input: id,
+                                deadline,
+                                unwoken,
+                            });
+                        }
+                    }
+                }
+                Asked::Requested(request) => return Some(Next::Requested(request)),
+                Asked::Woken(Ok(notices)) => {
+                    self.adopt_mode();
+                    let held = self.hold.take().map(|hold| hold.input);
+                    if let Some(woken) = self.keep_alive.woken(notices) {
+                        return Some(Next::Woken(held, woken));
+                    }
+                }
+                Asked::Woken(Err(unwoken)) => self.end_hold(unwoken),
+                Asked::Closed => {
+                    self.end_hold(Unwoken::Idle);
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn end_hold(&mut self, unwoken: Unwoken) {
+        if let Some(hold) = self.hold.take() {
+            hold.end(unwoken);
+        }
+    }
+
+    fn adopt_mode(&mut self) {
+        if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last() {
+            self.keep_alive.switch_mode(mode);
+        }
+    }
+
     /// What never reached the model dies with the process once stopped.
     fn warn_if_stopped(&self) {
         if self.stop.is_cancelled() {
             warn_unreported(self.keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
+        }
+    }
+}
+
+/// The next run of `inputs`. A session can sit here for hours, so what its
+/// mailbox holds is stored as it changes, and a process killed while idle
+/// still leaves a resume each result that came in.
+async fn next_run(inputs: &mut Inputs, track: &mut SessionTrack) -> Option<Next> {
+    let mailbox = inputs.keep_alive.mailbox.clone();
+    // Listening before the first save, so no change falls between the two.
+    let mut changed = pin!(mailbox.changed());
+    track.save_background();
+    let mut next = pin!(inputs.next());
+    loop {
+        tokio::select! {
+            biased;
+            next = &mut next => return next,
+            () = &mut changed => {
+                changed.set(mailbox.changed());
+                track.save_background();
+            }
         }
     }
 }
@@ -565,8 +731,8 @@ impl SessionStop {
     }
 }
 
-/// What a host asks of its session. One channel carries both, so they run
-/// in the order sent, and what is queued when the input ends still runs
+/// What a host asks of its session. One channel carries them all, so they
+/// run in the order sent, and what is queued when the input ends still runs
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
@@ -575,6 +741,26 @@ pub enum SessionInput {
     /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
     /// with [`DoneReason::Cancelled`], or `Error`.
     Compact(Option<String>),
+    /// Waits for background work to wake a turn under the last run's
+    /// settings, for a host that keeps its prompt open after the turn it
+    /// asked for. Sent with [`InputSender::send_on`], so a cancel of that
+    /// prompt ends the wait too. A wake drops `unwoken` and then opens a
+    /// [`RunOrigin::Woken`] run. Anything else sends on it: nothing is left
+    /// to wake a turn, `deadline` passed, a cancel covered this input, or
+    /// the host sent another one.
+    Wake {
+        deadline: Instant,
+        unwoken: oneshot::Sender<Unwoken>,
+    },
+}
+
+/// Why a [`SessionInput::Wake`] ended with no turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwoken {
+    Cancelled,
+    /// Nothing will wake a turn before the deadline. Results that come in
+    /// later ride the next prompt.
+    Idle,
 }
 
 impl From<AgentInput> for SessionInput {
@@ -588,16 +774,25 @@ impl From<AgentInput> for SessionInput {
 pub struct SessionClosed;
 
 /// Numbers each input it sends, so a cancel can name what it covers.
+#[derive(Clone)]
 pub struct InputSender {
     tx: UnboundedSender<(InputId, SessionInput)>,
     issued: Arc<AtomicU64>,
 }
 
 impl InputSender {
-    /// Ids start at 1. Dropping the sender ends the input.
+    /// Ids start at 1. Dropping every sender ends the input.
     pub fn send(&self, input: impl Into<SessionInput>) -> Result<(), SessionClosed> {
         let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
         self.tx.send((id, input.into())).map_err(|_| SessionClosed)
+    }
+
+    /// Sends `input` as more of the newest input sent, under its id, so a
+    /// cancel that covers one covers the other, whichever it raced.
+    pub fn send_on(&self, input: SessionInput) -> Result<(), SessionClosed> {
+        self.tx
+            .send((self.last_sent(), input))
+            .map_err(|_| SessionClosed)
     }
 
     /// The id of the newest input sent, 0 before the first.
@@ -780,19 +975,21 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let mut inputs = Inputs {
             host: input_rx,
             modes: mode_rx,
+            cancels: cancel_rx.clone(),
             keep_alive: KeepAlive::new(mailbox.clone(), params.background),
+            hold: None,
             stop: params.stop.clone(),
         };
         let mut run_id: u64 = 0;
         let mut listing = Listing::Due;
 
-        while let Some(next) = inputs.next().await {
+        while let Some(next) = next_run(&mut inputs, &mut track).await {
             let origin = next.origin();
             let event_tx = base_tx.with_run_id(run_id);
             run_id += 1;
             let run = RunScope::open(event_tx.clone(), origin.clone());
             let (trigger, cancel) = params.stop.child();
-            let cancel_task = relay_cancel(&cancel_rx, trigger, origin.input());
+            let cancel_task = relay_cancel(&cancel_rx, trigger, next.input());
 
             let ended = 'run: {
                 // MCP connects in the background, so a prompt that beats it
@@ -1129,6 +1326,8 @@ mod tests {
     const RUN_ID: u64 = 7;
     const TASK_ID: &str = "toolu_bg";
     const NOTICE_BODY: &str = "build finished";
+    const AGENT_TASK_ID: &str = "toolu_agent";
+    const AGENT_REPLY: &str = "the login bug is in the token refresh";
     const PROMPT: &str = "start the build";
     const PLAN_PATH: &str = "/project/plan.md";
     const CWD: &str = "/project";
@@ -1193,6 +1392,10 @@ mod tests {
         "prompts and compactions must end in the order sent, those queued at input end too";
     const CANCEL_ENDS_COMPACTION: &str =
         "a cancel during the listing must end the compaction once, as cancelled";
+    const HELD_WAKE_RUNS_TURN: &str = "a result must wake a turn for the host that holds a wake";
+    const WAKE_CANCEL_COVERS_TURN: &str = "a cancel of the wake must cover the turn it woke";
+    const UNHELD_RUNS_NO_WOKEN_TURN: &str = "a wake that ended must not run a woken turn";
+    const UNHELD_TAKES_NO_NOTICE: &str = "a wake that ended must leave the notices queued";
     const FAILED_COMPACT_KEEPS_WAKE: &str =
         "a failed compaction must leave the keep-alive waking the result";
     const IDLE_REQUEST_COMPACTS: &str =
@@ -2281,21 +2484,48 @@ mod tests {
         background: BackgroundMode,
         stop: CancelToken,
     ) -> (Inputs, InputSender, UnboundedSender<AgentMode>) {
-        let (prompt_tx, _canceller, receiver) = input_channel();
+        let (inputs, prompt_tx, _canceller, mode_tx) =
+            cancellable_inputs(mailbox, background, stop);
+        (inputs, prompt_tx, mode_tx)
+    }
+
+    fn cancellable_inputs(
+        mailbox: &SessionMailbox,
+        background: BackgroundMode,
+        stop: CancelToken,
+    ) -> (Inputs, InputSender, Canceller, UnboundedSender<AgentMode>) {
+        let (prompt_tx, canceller, receiver) = input_channel();
         let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
             host: receiver.inputs,
             modes,
+            cancels: receiver.cancels,
             keep_alive: KeepAlive::new(mailbox.clone(), background),
+            hold: None,
             stop,
         };
-        (inputs, prompt_tx, mode_tx)
+        (inputs, prompt_tx, canceller, mode_tx)
+    }
+
+    /// The session's side of a prompt whose turn ran.
+    async fn run_a_prompt(inputs: &mut Inputs, prompt_tx: &InputSender) {
+        prompt_tx.send(prompt_input()).unwrap();
+        let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
+        inputs.keep_alive.follow(&prompt);
+    }
+
+    fn send_wake(prompt_tx: &InputSender, wait: Duration) -> oneshot::Receiver<Unwoken> {
+        let (unwoken, unwoken_rx) = oneshot::channel();
+        let deadline = Instant::now() + wait;
+        let wake = SessionInput::Wake { deadline, unwoken };
+        prompt_tx.send_on(wake).unwrap();
+        unwoken_rx
     }
 
     impl Next {
         fn into_input(self) -> AgentInput {
             match self {
-                Self::Prompt(_, input) | Self::Woken(input) => input,
+                Self::Prompt(_, input) | Self::Woken(_, input) => input,
                 Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
             }
         }
@@ -2400,15 +2630,24 @@ mod tests {
         assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
     }
 
-    #[test]
-    fn open_mailbox_restores_the_receipts_a_stored_session_left() {
+    /// A result its process never got to hand over comes back as it was,
+    /// and only work that never reported is lost.
+    #[test_case(true, TaskEnd::Finished ; "a_result_no_run_read")]
+    #[test_case(false, TaskEnd::Lost ; "work_that_never_reported")]
+    fn open_mailbox_restores_what_a_stored_session_left(reported: bool, end: TaskEnd) {
+        let exited = SessionMailbox::register(MakiId::generate());
+        exited.track(TASK_ID);
+        if reported {
+            settle_waking(&exited);
+        }
         let mut stored = StoredSession::new("", CWD);
-        stored.meta.pending_background = vec![TASK_ID.into()];
+        exited.store_in(&mut stored.meta);
         let resumed = Resumed::stored(SessionRef::from(MakiId::generate()), stored);
 
         let mailbox = open_mailbox(&resumed);
 
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
+        assert_eq!(mailbox.queued_end(TASK_ID), Some(end));
     }
 
     #[test_case(BackgroundMode::from_wait(None), false ; "zero_timeout")]
@@ -2508,8 +2747,8 @@ mod tests {
         assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
     }
 
-    /// ACP's mode: results ride the next prompt, and nothing holds the
-    /// session open once its input ends.
+    /// ACP's mode: only a host's wake lets a result run a turn, and nothing
+    /// holds the session open once its input ends.
     #[tokio::test]
     async fn detached_never_keeps_the_session_alive() {
         let mailbox = SessionMailbox::register(MakiId::generate());
@@ -2519,6 +2758,158 @@ mod tests {
         keep_alive.follow(&prompt_input());
 
         assert!(keep_alive.next_input().await.is_none());
+    }
+
+    /// ACP holds its prompt open with a wake: the result runs a turn the
+    /// wake's cancel covers, and the dropped sender tells the host one runs.
+    #[tokio::test]
+    async fn a_held_wake_runs_a_turn_on_the_result() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        let (mut inputs, prompt_tx, _canceller, _mode_tx) =
+            cancellable_inputs(&mailbox, BackgroundMode::Detached, CancelToken::none());
+        mailbox.track(TASK_ID);
+        run_a_prompt(&mut inputs, &prompt_tx).await;
+        let mut unwoken = send_wake(&prompt_tx, LONG_WAIT);
+
+        let woken = {
+            let mut next = pin!(inputs.next());
+            assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
+            assert!(unwoken.try_recv().is_err(), "{WAITS_FOR_WORK}");
+            settle_waking(&mailbox);
+            next.await.expect(HELD_WAKE_RUNS_TURN)
+        };
+
+        assert_eq!(
+            woken.input(),
+            Some(prompt_tx.last_sent()),
+            "{WAKE_CANCEL_COVERS_TURN}"
+        );
+        assert!(matches!(woken.origin(), RunOrigin::Woken { .. }));
+        let woken = woken.into_input();
+        assert_eq!(woken.preamble.len(), 1);
+        assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
+        assert!(unwoken.await.is_err(), "{HELD_WAKE_RUNS_TURN}");
+    }
+
+    /// A subagent's reply, where [`settle_waking`] is a shell's output.
+    fn settle_agent(mailbox: &SessionMailbox) {
+        mailbox.settle(
+            AGENT_TASK_ID,
+            Some(BackgroundNotice {
+                markdown: true,
+                text: AGENT_REPLY.into(),
+                display: None,
+                wake: true,
+                end: TaskEnd::Finished,
+            }),
+        );
+    }
+
+    fn woken_with(woken: Option<Next>) -> Vec<String> {
+        let woken = woken.expect(HELD_WAKE_RUNS_TURN).into_input();
+        let texts = woken
+            .preamble
+            .iter()
+            .filter_map(Message::first_text_content);
+        texts.map(str::to_owned).collect()
+    }
+
+    /// A shell and a subagent both moved off the prompt's turn. Each wake
+    /// takes every result in by then, the next one waits for the work still
+    /// out, and with none left the host is told to answer its prompt.
+    #[test_case(true ; "both_in_before_the_wake")]
+    #[test_case(false ; "one_at_a_time")]
+    #[tokio::test]
+    async fn held_wakes_run_a_turn_on_every_result(together: bool) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        let (mut inputs, prompt_tx, _canceller, _mode_tx) =
+            cancellable_inputs(&mailbox, BackgroundMode::Detached, CancelToken::none());
+        mailbox.track(TASK_ID);
+        mailbox.track(AGENT_TASK_ID);
+        run_a_prompt(&mut inputs, &prompt_tx).await;
+        settle_waking(&mailbox);
+
+        if together {
+            settle_agent(&mailbox);
+            let _unwoken = send_wake(&prompt_tx, LONG_WAIT);
+            assert_eq!(woken_with(inputs.next().await), [NOTICE_BODY, AGENT_REPLY]);
+        } else {
+            let _unwoken = send_wake(&prompt_tx, LONG_WAIT);
+            assert_eq!(woken_with(inputs.next().await), [NOTICE_BODY]);
+            let _unwoken = send_wake(&prompt_tx, LONG_WAIT);
+            let mut next = pin!(inputs.next());
+            assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
+            settle_agent(&mailbox);
+            assert_eq!(woken_with(next.await), [AGENT_REPLY]);
+        }
+
+        let unwoken = send_wake(&prompt_tx, LONG_WAIT);
+        assert!(
+            inputs.next().now_or_never().is_none(),
+            "{UNHELD_RUNS_NO_WOKEN_TURN}"
+        );
+        assert_eq!(unwoken.await, Ok(Unwoken::Idle));
+    }
+
+    enum Unheld {
+        NothingOut,
+        Lapsed,
+        BeforeTheFirstRun,
+        AfterAFailedRun,
+        CancelCovered,
+        NextPrompt,
+    }
+
+    /// A wake that ends with no turn answers its host and takes no notice,
+    /// so the result still rides the next prompt or the session meta.
+    #[test_case(Unheld::NothingOut, Unwoken::Idle ; "nothing_out")]
+    #[test_case(Unheld::Lapsed, Unwoken::Idle ; "deadline_passed")]
+    #[test_case(Unheld::BeforeTheFirstRun, Unwoken::Idle ; "before_the_first_run")]
+    #[test_case(Unheld::AfterAFailedRun, Unwoken::Idle ; "after_a_failed_run")]
+    #[test_case(Unheld::CancelCovered, Unwoken::Cancelled ; "cancel_covered")]
+    #[test_case(Unheld::NextPrompt, Unwoken::Idle ; "next_prompt")]
+    #[tokio::test]
+    async fn a_held_wake_ends_with_no_turn(unheld: Unheld, expected: Unwoken) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        let (mut inputs, prompt_tx, canceller, _mode_tx) =
+            cancellable_inputs(&mailbox, BackgroundMode::Detached, CancelToken::none());
+        mailbox.track(TASK_ID);
+        if !matches!(unheld, Unheld::BeforeTheFirstRun) {
+            run_a_prompt(&mut inputs, &prompt_tx).await;
+        }
+        let wait = match unheld {
+            Unheld::Lapsed => Duration::ZERO,
+            _ => LONG_WAIT,
+        };
+        let queued = match unheld {
+            Unheld::NothingOut => {
+                mailbox.settle(TASK_ID, None);
+                0
+            }
+            _ => {
+                settle_waking(&mailbox);
+                1
+            }
+        };
+        if matches!(unheld, Unheld::AfterAFailedRun) {
+            inputs.keep_alive.fail();
+        }
+
+        let unwoken = send_wake(&prompt_tx, wait);
+        match unheld {
+            Unheld::CancelCovered => canceller.cancel(),
+            Unheld::NextPrompt => prompt_tx.send(prompt_input()).unwrap(),
+            _ => {}
+        }
+        let next = inputs.next().now_or_never();
+
+        assert_eq!(
+            matches!(next, Some(Some(Next::Prompt(..)))),
+            matches!(unheld, Unheld::NextPrompt),
+            "{UNHELD_RUNS_NO_WOKEN_TURN}"
+        );
+        assert_eq!(unwoken.await, Ok(expected));
+        assert_eq!(mailbox.drain().len(), queued, "{UNHELD_TAKES_NO_NOTICE}");
     }
 
     /// `await_shutdown` bounds teardown, not the session: a task with work left

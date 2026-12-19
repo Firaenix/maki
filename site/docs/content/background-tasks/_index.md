@@ -248,6 +248,8 @@ Maki exited or reloaded, or this session was forked, before it reported back.
 
 The message does not start a turn and reaches the model with your next prompt. A fork only reports receipts that are still in its history.
 
+A result no turn read before Maki exited is stored with the session. The next resume hands it to the model as it was, so only unfinished work is reported lost.
+
 ## Headless, SDK and ACP
 
 These modes have no `Ctrl+B`. Where moves are on, the model can still move work with `background = true`, `ctx:background()` and `background_on_timeout`:
@@ -255,6 +257,6 @@ These modes have no `Ctrl+B`. Where moves are on, the model can still move work 
 | Mode | Moves | Results |
 |------|-------|---------|
 | `-p` / `--print`, SDK | Off unless you pass `--background-timeout` | See [Headless Mode](/docs/headless/#background-tasks), which also explains why moves are off. |
-| ACP | On unless you pass `--background-timeout 0` | Arrive with the next prompt. No turn starts on its own. Closing the session stops the work. See [ACP](/docs/acp/#background-tasks). |
+| ACP | On unless you pass `--background-timeout 0` | Wake a turn inside the open prompt, for up to `--background-timeout` after its turn. Later ones arrive with the next prompt. Closing the session stops the work. See [ACP](/docs/acp/#background-tasks). |
 
 Nobody answers a moved subagent's prompts here, so they are denied and its tools need [allow rules](/docs/permissions/).

@@ -97,6 +97,15 @@ The editor's own controls replace TUI-only commands like `/model`. Lua plugin co
 
 ## Background tasks
 
-`background = true` and `background_on_timeout` move work to the background as in the TUI. No turn starts on its own, so results arrive with the next prompt. Closing the session stops the work.
+`background = true` and `background_on_timeout` move work to the background as in the TUI.
 
-Moves are on by default. `maki --background-timeout 0 acp` turns them off, and other values change nothing in ACP. See [Background Tasks](/docs/background-tasks/#headless-sdk-and-acp).
+A turn that ends while background work still runs leaves its `session/prompt` open. Each result wakes the model for another turn, which streams as part of the same prompt. An editor reads an answered prompt as an idle agent, and some stop idle agents, so the open prompt is what keeps the work alive.
+
+The prompt is answered with `end_turn` when no background task is left running, or when `--background-timeout` runs out. The timeout counts from the end of the prompt's own turn and covers every woken turn. It defaults to 600 seconds.
+
+- A prompt that waits still counts as running, so a second `session/prompt` is refused. `session/cancel` ends the wait and answers `cancelled`.
+- A task still running at the timeout keeps running. Its result arrives with the next prompt.
+- A result no turn read is stored with the session. After a restart, `session/load` hands it to the model with the next prompt. Work that was still running when the process ended is reported as [lost](/docs/background-tasks/#lost-tasks).
+- Closing the session stops the work.
+
+Moves are on by default. `maki --background-timeout 0 acp` turns them off, and every call then blocks until it finishes. Any other value sets how long a prompt waits, in seconds. A task that never exits, like a dev server, holds each prompt for the full wait, so pick a short one if you run those. See [Background Tasks](/docs/background-tasks/#headless-sdk-and-acp).

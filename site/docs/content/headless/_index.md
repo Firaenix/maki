@@ -116,7 +116,7 @@ The process exits once nothing is running. If `--background-timeout` runs out fi
 N background task result(s) never reached the model before --background-timeout ran out ...
 ```
 
-No turn starts past the deadline, so the count includes results that came in during the last turn. Resuming the session reports all of them as lost.
+No turn starts past the deadline, so the count includes results that came in during the last turn. Resuming the session hands the model the results that came in and reports the rest as lost.
 
 ## Subagents
 

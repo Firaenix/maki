@@ -260,18 +260,25 @@ impl SessionTrack {
         let mut usage = self.opened_usage;
         usage += self.spend.totals().usage;
         if usage == self.store.session.token_usage && !self.history.has_unsaved() {
+            self.save_background();
             return;
         }
         let history = &mut self.history;
         let store = &mut self.store;
         match store.record_turn(history.snapshot(), self.gauge.size(), usage) {
             Ok(()) => history.mark_saved(),
-            // Only headless runs save through here (the TUI has its own
-            // writer), so printing cannot tear a drawn frame.
-            Err(e) => {
-                warn!(error = %e, session_id = %store.session.id, "failed to persist session");
-                eprintln!("{SAVE_FAILED}{}: {e}", store.session.id);
-            }
+            Err(e) => store.report_failed(&e),
+        }
+    }
+
+    /// Stores what the mailbox holds when that moved since the last write: a
+    /// result that came in with no turn to read it, or work that started or
+    /// ended. A driver calls it while its session sits idle, so a process
+    /// killed there still leaves the result for a resume. The transcript on
+    /// disk stays as it is, for the reasons [`Self::settle`] gives.
+    pub fn save_background(&mut self) {
+        if let Err(e) = self.store.record_background() {
+            self.store.report_failed(&e);
         }
     }
 }
@@ -376,8 +383,8 @@ impl SessionStore {
     /// down to nothing from replacing the copy it was restored from.
     ///
     /// The receipts still unsettled go with the transcript that holds them,
-    /// so a process that dies with work out leaves a resume something to
-    /// tell the model.
+    /// and so do the answers queued for them, so a process that dies with
+    /// work out leaves a resume something to tell the model.
     ///
     /// The transcript is adopted the way the TUI's writer adopts it, so after
     /// this process's first write a turn that only grew it is an append.
@@ -391,16 +398,41 @@ impl SessionStore {
             Arc::make_mut(&mut self.session).token_usage = usage;
             return Ok(());
         }
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
             context_size,
-            pending_background: self.mailbox.unsettled(),
             ..self.session.meta.clone()
         };
-        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
-            m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-        });
+        self.mailbox.store_in(&mut meta);
+        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, tool_use_ids);
         self.claim.persist(&self.session)
     }
+
+    /// [`Self::record_turn`] for a mailbox that moved with no turn. A session
+    /// no turn wrote yet stays off the disk, and its first turn stores this.
+    fn record_background(&mut self) -> Result<(), SessionError> {
+        let mut meta = self.session.meta.clone();
+        self.mailbox.store_in(&mut meta);
+        if meta == self.session.meta || self.session.messages().is_empty() {
+            return Ok(());
+        }
+        let usage = self.session.token_usage;
+        StoredSession::checkpoint(&mut self.session, None, meta, usage, tool_use_ids);
+        self.claim.persist(&self.session)
+    }
+
+    /// Only headless runs save through here (the TUI has its own writer), so
+    /// printing cannot tear a drawn frame.
+    fn report_failed(&self, error: &SessionError) {
+        warn!(%error, session_id = %self.session.id, "failed to persist session");
+        eprintln!("{SAVE_FAILED}{}: {error}", self.session.id);
+    }
+}
+
+fn tool_use_ids(message: &Message) -> Vec<String> {
+    message
+        .tool_uses()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -457,6 +489,7 @@ mod tests {
     const BACKGROUND_RESULT: &str = "build finished";
     const UNSETTLED_STORED: &str = "a receipt the model still waits on must reach the meta";
     const SETTLED_CLEARED: &str = "a result a run read must leave the meta";
+    const RESULT_STORED: &str = "a result that came in with no turn must reach the next process";
     const TURN_COST: f64 = 0.25;
     const LATE_COST: f64 = 0.5;
     const LATE_INPUT_TOKENS: u64 = 300;
@@ -938,16 +971,7 @@ mod tests {
             "{UNSETTLED_STORED}"
         );
 
-        mailbox.settle(
-            BACKGROUND_TASK_ID,
-            Some(BackgroundNotice {
-                markdown: false,
-                text: BACKGROUND_RESULT.into(),
-                display: None,
-                wake: true,
-                end: TaskEnd::Finished,
-            }),
-        );
+        mailbox.settle(BACKGROUND_TASK_ID, background_result());
         push_turn(&mut track, MODEL_SPEC, |params| {
             for notice in mailbox.drain() {
                 params.history.push(notice);
@@ -957,6 +981,47 @@ mod tests {
             stored().meta.pending_background.is_empty(),
             "{SETTLED_CLEARED}"
         );
+    }
+
+    fn background_result() -> Option<BackgroundNotice<'static>> {
+        Some(BackgroundNotice {
+            markdown: false,
+            text: BACKGROUND_RESULT.into(),
+            display: None,
+            wake: true,
+            end: TaskEnd::Finished,
+        })
+    }
+
+    /// A session can sit idle for hours after its last turn. A result that
+    /// comes in then has no turn to store it, and a process killed before
+    /// the next one must still leave it for a resume, with the transcript on
+    /// disk as the last turn left it.
+    #[test_case(true ; "after_a_turn")]
+    #[test_case(false ; "before_the_first_turn")]
+    fn a_result_no_turn_read_is_stored_for_a_resume(turn_ran: bool) {
+        let tmp = TempDir::new().unwrap();
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let claim = SessionClaim::acquire(id, &state_dir(&tmp)).expect("nothing else holds it");
+        let mut track = open_track(Resumed::empty(SessionRef::from(id)), claim);
+        mailbox.track(BACKGROUND_TASK_ID);
+        if turn_ran {
+            push_prompt(&mut track, MODEL_SPEC, PROMPT);
+        }
+
+        mailbox.settle(BACKGROUND_TASK_ID, background_result());
+        track.save_background();
+
+        let Ok(stored) = StoredSession::load(id, &state_dir(&tmp)) else {
+            assert!(!turn_ran, "{RESULT_STORED}");
+            return;
+        };
+        assert!(turn_ran, "{NO_EMPTY_FILE}");
+        assert_eq!(stored.messages().len(), 1, "{UNTOUCHED}");
+        let resumed = SessionMailbox::register(MakiId::generate());
+        resumed.restore(&stored.meta, stored.messages());
+        assert_eq!(resumed.drain(), mailbox.drain(), "{RESULT_STORED}");
     }
 
     /// A headless driver keeps no other record of its settings or its spend,
