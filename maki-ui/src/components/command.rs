@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -285,6 +286,7 @@ pub struct CommandPalette {
     /// `Esc` closes the list but leaves this alone, so the palette stays shut
     /// until the text changes.
     synced: Option<(u64, Option<usize>)>,
+    tracking: bool,
     inline: Option<Range<usize>>,
     selected: usize,
     scroll_offset: usize,
@@ -303,8 +305,34 @@ pub struct CommandPalette {
     current_bang: bool,
 }
 
+fn slash_at_cursor(value: &str, end: usize) -> Option<Range<usize>> {
+    let line = value.trim_start();
+    if line.starts_with('!')
+        || line
+            .strip_prefix("/cd")
+            .is_some_and(|s| s.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    let word = value[..end].rsplit(char::is_whitespace).next()?;
+    let (prefix, query) = word.split_once(COMMAND_PREFIX)?;
+    if !prefix.chars().all(char::is_alphanumeric)
+        || query.contains(COMMAND_PREFIX)
+        || (!prefix.is_empty() && query.contains('.'))
+    {
+        return None;
+    }
+    let start = end - query.len() - COMMAND_PREFIX.len_utf8();
+    let leading = value[..start].trim().is_empty();
+    if leading && (end == value.len() || !value[end..].starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some(start..end)
+}
+
 fn inline_edit(input: &TextBuffer, range: Range<usize>, text: String) -> TextEdit {
-    let stop = range.end + usize::from(input.value()[range.end..].starts_with(' '));
+    let gap = text.ends_with(' ') || input.value()[..range.start].ends_with(char::is_whitespace);
+    let stop = range.end + usize::from(gap && input.value()[range.end..].starts_with(' '));
     TextEdit {
         start: range.start,
         stop,
@@ -318,7 +346,7 @@ impl CommandPalette {
         mcp_reader: McpSnapshotReader,
         lua_reader: LuaCommandReader,
     ) -> Self {
-        let snap = mcp_reader.load();
+        let snap = mcp_reader.command_snapshot();
         let mcp_generation = snap.generation;
         let prompts = snap.prompts.clone();
         let skills = snap.skills.clone();
@@ -330,6 +358,7 @@ impl CommandPalette {
         let nucleo = Self::build_nucleo(&custom_commands, &prompts, &skills, &lua_commands);
         Self {
             synced: None,
+            tracking: false,
             inline: None,
             selected: 0,
             scroll_offset: 0,
@@ -395,10 +424,12 @@ impl CommandPalette {
                     max_args: usize::MAX,
                     command_type: CommandType::McpSkill(i),
                 });
+        let mut seen = HashSet::new();
         builtins
             .chain(prompt_commands)
             .chain(lua)
             .chain(skills)
+            .filter(|item| seen.insert(item.name.to_ascii_lowercase()))
             .collect()
     }
 
@@ -497,21 +528,17 @@ impl CommandPalette {
 
     fn follow(&mut self, input: &TextBuffer) {
         let value = input.value();
-        let leading = value.trim_start().starts_with(COMMAND_PREFIX);
-        let cursor = (!leading && input.selection().is_none()).then(|| input.cursor_byte());
+        let cursor = input.selection().is_none().then(|| input.cursor_byte());
         let position = (input.version(), cursor);
-        if self.synced == Some(position) {
+        if self.synced == Some(position)
+            && (!self.tracking
+                || (self.mcp_reader.load().generation == self.mcp_generation
+                    && self.lua_reader.load().generation == self.lua_generation))
+        {
             return;
         }
         self.synced = Some(position);
-        let inline = cursor.and_then(|end| {
-            let (_, word) = value[..end].rsplit_once(char::is_whitespace)?;
-            let query = word.strip_prefix(COMMAND_PREFIX)?;
-            if value.trim_start().starts_with('!') || query.contains(COMMAND_PREFIX) {
-                return None;
-            }
-            Some(end - word.len()..end)
-        });
+        let inline = cursor.and_then(|end| slash_at_cursor(value, end));
         if self.inline.as_ref().map(|r| r.start) != inline.as_ref().map(|r| r.start) {
             self.selected = 0;
             self.scroll_offset = 0;
@@ -521,10 +548,11 @@ impl CommandPalette {
     }
 
     fn sync(&mut self, input: &str) {
-        let mcp_snap = self.mcp_reader.load();
         let lua_snap = self.lua_reader.load();
-        if mcp_snap.generation != self.mcp_generation || lua_snap.generation != self.lua_generation
+        if self.mcp_reader.load().generation != self.mcp_generation
+            || lua_snap.generation != self.lua_generation
         {
+            let mcp_snap = self.mcp_reader.command_snapshot();
             self.mcp_generation = mcp_snap.generation;
             self.mcp_prompts = mcp_snap.prompts.clone();
             self.mcp_skills = mcp_snap.skills.clone();
@@ -538,11 +566,10 @@ impl CommandPalette {
             );
         }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
-            self.filtered.clear();
-            self.current_arg_count = 0;
-            self.current_bang = false;
+            self.close();
             return;
         };
+        self.tracking = true;
 
         let parts: Vec<&str> = stripped.split_whitespace().collect();
         let raw_word = parts.first().copied().unwrap_or(stripped);
@@ -640,6 +667,7 @@ impl CommandPalette {
     }
 
     pub fn close(&mut self) {
+        self.tracking = false;
         self.filtered.clear();
         self.selected = 0;
         self.scroll_offset = 0;
@@ -798,12 +826,6 @@ impl CommandPalette {
         input: &TextBuffer,
         caret: Option<Position>,
     ) -> Option<Rect> {
-        if self.is_open()
-            && (self.mcp_reader.load().generation != self.mcp_generation
-                || self.lua_reader.load().generation != self.lua_generation)
-        {
-            self.synced = None;
-        }
         self.follow(input);
         let caret = caret.unwrap_or_else(|| Position::new(input_area.x, input_area.y));
         let area = Rect {
@@ -818,11 +840,10 @@ impl CommandPalette {
         if !self.is_open() || area.is_empty() {
             return None;
         }
-        let inline = self.inline.is_some();
         let footer = hint_footer(&[
             ("↑/↓", "move"),
             ("Enter", "run"),
-            ("Tab", if inline { "insert" } else { "complete" }),
+            ("Tab", "complete"),
             ("Esc", "close"),
         ]);
         let count = self.filtered.len();
@@ -1507,6 +1528,63 @@ mod tests {
         assert!(p.find_lua_command("/new1").is_some());
     }
 
+    fn skill_snapshot(generation: u64) -> McpSnapshotReader {
+        McpSnapshotReader::from_snapshot(McpSnapshot {
+            generation,
+            skills: vec![McpSkillInfo {
+                server: "hub".into(),
+                name: "orchestrate".into(),
+                description: "Coordinate a project".into(),
+                uri: "skill://hub/orchestrate/SKILL.md".into(),
+                files: vec![],
+                dynamic: false,
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test_case("/orchestrate")]
+    #[test_case("draft /orchestrate")]
+    #[test_case("draft/orchestrate")]
+    #[test_case("/help /orchestrate")]
+    fn unmatched_skill_search_follows_discovery_until_dismissed(draft: &str) {
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
+        let mut input = TextBuffer::new(draft.into());
+        input.move_to_end();
+        assert!(!p.is_active(&input));
+        p.mcp_reader = skill_snapshot(1);
+        assert_eq!(p.enter_target(&input).as_deref(), Some("/orchestrate"));
+        assert!(matches!(
+            p.filtered[0].command_type,
+            CommandType::McpSkill(_)
+        ));
+        p.handle_key(key(KeyCode::Esc), &input);
+        p.mcp_reader = skill_snapshot(2);
+        assert!(!p.is_active(&input));
+    }
+
+    #[test]
+    fn the_slash_at_the_caret_always_offers_the_same_commands() {
+        let mut p = CommandPalette::new(sample_custom(), skill_snapshot(1), sample_lua_commands());
+        let mut input = TextBuffer::new("/".into());
+        let mut commands = |draft: &str, cursor: usize| {
+            input.set_value(draft);
+            input.set_cursor(0, cursor);
+            assert!(p.is_active(&input), "{draft}");
+            p.filtered
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let all = commands("/", 1);
+        assert!(all.iter().any(|s| s == "/orchestrate"));
+        for prefix in ["draft ", "draft", "λ ", "/help ", "/compact draft "] {
+            let text = format!("{prefix}/ suffix");
+            assert_eq!(commands(&text, prefix.chars().count() + 1), all, "{text}");
+        }
+        assert_eq!(commands("/ suffix", 1), all);
+    }
+
     #[test_case("/" ; "leading")]
     #[test_case("draft /" ; "inline")]
     fn open_popup_picks_up_deferred_commands_without_reopening_after_escape(draft: &str) {
@@ -1551,6 +1629,10 @@ mod tests {
     }
 
     #[test_case("path/to/help")]
+    #[test_case("@src/ma")]
+    #[test_case("src/main.rs")]
+    #[test_case("read ./help")]
+    #[test_case("read ~/help")]
     #[test_case("see https://example.org/help")]
     #[test_case("read /usr/bin")]
     #[test_case("read //help")]

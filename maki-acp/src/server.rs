@@ -536,7 +536,7 @@ fn watch_prompt_commands(
             }
             plugins.mark_unchanged();
             servers.mark_unchanged();
-            let snapshot = reader.load_full();
+            let snapshot = reader.command_snapshot();
             let hosted = host
                 .as_ref()
                 .map(|host| host.commands())
@@ -1153,7 +1153,7 @@ fn handle_prompt(
         Some((ContentBlock::Text(TextContent { text, .. }), rest)) => (text.as_str(), rest),
         _ => ("", req.prompt.as_slice()),
     };
-    let snapshot = session.mcp_prompts.load_full();
+    let snapshot = session.mcp_prompts.command_snapshot();
     let host = srv.stack.command_host.as_ref();
     let hosted = host
         .filter(|_| command_line.trim_start().starts_with(COMMAND_PREFIX))

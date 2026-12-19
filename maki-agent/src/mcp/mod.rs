@@ -18,6 +18,7 @@
 pub mod config;
 pub mod error;
 pub mod oauth;
+mod skill_cache;
 pub mod transport;
 
 use std::collections::hash_map::Entry;
@@ -44,6 +45,7 @@ use self::config::{
     ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
 use self::error::McpError;
+use self::skill_cache::SkillCache;
 use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
 use crate::tools::CallOrigin;
@@ -224,6 +226,7 @@ impl McpSkillDef {
 struct ServerEntry {
     name: String,
     config: Option<ServerConfig>,
+    skill_cache: Option<SkillCache>,
     transport_kind: &'static str,
     origin: PathBuf,
     status: McpServerStatus,
@@ -471,7 +474,10 @@ pub struct McpSnapshot {
 /// Read-only view of the latest published `McpSnapshot`. Handing this out instead of the
 /// raw `ArcSwap` keeps outside code from publishing snapshots of its own.
 #[derive(Clone)]
-pub struct McpSnapshotReader(Arc<ArcSwap<McpSnapshot>>);
+pub struct McpSnapshotReader {
+    live: Arc<ArcSwap<McpSnapshot>>,
+    cached_skills: Arc<[McpSkillInfo]>,
+}
 
 impl McpSnapshotReader {
     pub fn empty() -> Self {
@@ -479,15 +485,32 @@ impl McpSnapshotReader {
     }
 
     pub fn from_snapshot(snapshot: McpSnapshot) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(snapshot)))
+        Self {
+            live: Arc::new(ArcSwap::from_pointee(snapshot)),
+            cached_skills: Arc::default(),
+        }
     }
 
     pub fn load(&self) -> Guard<Arc<McpSnapshot>> {
-        self.0.load()
+        self.live.load()
     }
 
     pub fn load_full(&self) -> Arc<McpSnapshot> {
-        self.0.load_full()
+        self.live.load_full()
+    }
+
+    pub fn command_snapshot(&self) -> Arc<McpSnapshot> {
+        let mut snapshot = self.load_full();
+        for skill in self.cached_skills.iter() {
+            if snapshot
+                .infos
+                .iter()
+                .any(|info| info.name == skill.server && info.status == McpServerStatus::Connecting)
+            {
+                Arc::make_mut(&mut snapshot).skills.push(skill.clone());
+            }
+        }
+        snapshot
     }
 }
 
@@ -515,6 +538,7 @@ pub struct McpHandle {
     /// copied into every republished `ToolIndex`.
     defer_tools: usize,
     skills_enabled: bool,
+    cached_skills: Arc<[McpSkillInfo]>,
     ready_rx: watch::Receiver<()>,
 }
 
@@ -863,7 +887,10 @@ impl McpHandle {
     }
 
     pub fn reader(&self) -> McpSnapshotReader {
-        McpSnapshotReader(Arc::clone(&self.snapshot))
+        McpSnapshotReader {
+            live: Arc::clone(&self.snapshot),
+            cached_skills: Arc::clone(&self.cached_skills),
+        }
     }
 
     /// Where wire names (`server__tool`, what providers send) and internal names
@@ -1140,6 +1167,7 @@ impl McpHandle {
             snapshot: Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
             defer_tools: 0,
             skills_enabled: false,
+            cached_skills: Arc::default(),
             ready_rx: watch::channel(()).1,
         }
     }
@@ -1152,9 +1180,7 @@ pub async fn start(
     project_config: ProjectConfig,
 ) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
-    let cwd = cwd.to_owned();
-    let (config, config_errors) = blocking(move || load_config(&cwd, project_config)).await;
-    (start_with_config(config), config_errors)
+    start_with_extra(cwd, project_config, Vec::new()).await
 }
 
 /// `start` for callers with no frame to protect, who want the tools up front.
@@ -1178,19 +1204,21 @@ pub async fn start_with_extra(
     extra: Vec<(String, RawTransport)>,
 ) -> (Option<McpHandle>, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
-    let (mut config, config_errors) =
-        blocking(move || load_config(&owned_cwd, project_config)).await;
-    for (name, transport) in extra {
-        match config.mcp.entry(name) {
-            Entry::Vacant(slot) => {
-                slot.insert(RawServerConfig::runtime(transport));
-            }
-            Entry::Occupied(slot) => {
-                warn!(server = slot.key(), "runtime MCP server already configured");
+    blocking(move || {
+        let (mut config, config_errors) = load_config(&owned_cwd, project_config);
+        for (name, transport) in extra {
+            match config.mcp.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert(RawServerConfig::runtime(transport));
+                }
+                Entry::Occupied(slot) => {
+                    warn!(server = slot.key(), "runtime MCP server already configured");
+                }
             }
         }
-    }
-    (start_with_config(config), config_errors)
+        (start_with_config(config), config_errors)
+    })
+    .await
 }
 
 pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
@@ -1202,6 +1230,12 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
     let defer_tools = config.defer_tools.unwrap_or(DEFAULT_DEFER_TOOLS);
     let skills_enabled = config.mcp.values().any(|s| s.enabled && s.skills);
     let inner = parse_entries(config);
+    let cached_skills = inner
+        .entries
+        .iter()
+        .filter_map(|entry| entry.skill_cache.as_ref()?.read(&entry.name))
+        .flatten()
+        .collect();
 
     let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
@@ -1215,6 +1249,7 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
         snapshot: Arc::clone(&snapshot),
         defer_tools,
         skills_enabled,
+        cached_skills,
         ready_rx,
     };
 
@@ -1269,7 +1304,12 @@ async fn run(
                 // now, so a late result must not resurrect it. Dropping it
                 // kills the transport it carries.
                 if inner.entries[i].status == McpServerStatus::Connecting {
-                    let _ = apply_start_result(&mut inner.entries[i], result, "start");
+                    let entry = &mut inner.entries[i];
+                    if apply_start_result(entry, result, "start").is_ok()
+                        && let Some(cache) = entry.skill_cache.take()
+                    {
+                        cache.save(&entry.skills).await;
+                    }
                 }
             }
             Step::Command(McpCommand::Toggle { server, enabled }) => {
@@ -1493,9 +1533,14 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
                 (None, McpServerStatus::Failed(e.to_string()))
             }
         };
+        let skill_cache = config
+            .as_ref()
+            .filter(|_| !disabled)
+            .and_then(|server| SkillCache::for_server(server, &origin));
         entries.push(ServerEntry {
             name,
             config,
+            skill_cache,
             transport_kind,
             origin,
             status,
@@ -1746,6 +1791,7 @@ pub mod test_support {
         let entry = ServerEntry {
             name: "stub".into(),
             config: None,
+            skill_cache: None,
             transport_kind: "stub",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
@@ -1779,6 +1825,7 @@ pub mod test_support {
                 snapshot,
                 defer_tools: 0,
                 skills_enabled: false,
+                cached_skills: Arc::default(),
                 ready_rx: watch::channel(()).1,
             },
             &[],
@@ -2104,6 +2151,7 @@ mod tests {
         ServerEntry {
             name: name.into(),
             config: None,
+            skill_cache: None,
             transport_kind: "fake",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
@@ -2157,9 +2205,42 @@ mod tests {
             snapshot,
             defer_tools,
             skills_enabled: false,
+            cached_skills: Arc::default(),
             ready_rx: watch::channel(()).1,
         };
         (inner, McpSession::new(handle, &[]))
+    }
+
+    #[test]
+    fn connecting_shortcuts_are_only_visible_to_commands_and_never_survive_connection() {
+        let mut entry = fake_entry(SERVER, FakeTransport::new());
+        entry.status = McpServerStatus::Connecting;
+        entry.transport = None;
+        let (mut inner, session) = setup(vec![entry]);
+        let mut reader = session.reader();
+        let uri = "skill://srv/orchestrate/SKILL.md";
+        reader.cached_skills = Arc::from([McpSkillInfo {
+            server: SERVER.into(),
+            name: "orchestrate".into(),
+            description: "Coordinate".into(),
+            uri: uri.into(),
+            files: Vec::new(),
+            dynamic: false,
+        }]);
+        assert_eq!(reader.command_snapshot().skills[0].uri, uri);
+        assert!(reader.load().skills.is_empty());
+        assert!(session.resolve_skill_uri("orchestrate").is_err());
+        assert!(session.skill_server(uri).is_none());
+        for status in [
+            McpServerStatus::Running,
+            McpServerStatus::Failed("offline".into()),
+            McpServerStatus::Disabled,
+            McpServerStatus::NeedsAuth { url: None },
+        ] {
+            inner.entries[0].status = status;
+            publish(&inner, &session.index, &session.snapshot);
+            assert!(reader.command_snapshot().skills.is_empty());
+        }
     }
 
     #[test]
@@ -3066,6 +3147,7 @@ mod tests {
         let entry = ServerEntry {
             name: "hub".into(),
             config: None,
+            skill_cache: None,
             transport_kind: "http",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
@@ -3132,6 +3214,7 @@ mod tests {
         let entry = ServerEntry {
             name: "hub".into(),
             config: None,
+            skill_cache: None,
             transport_kind: "http",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
