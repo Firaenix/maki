@@ -199,8 +199,10 @@ pub struct Cli {
     /// the model for another turn. Tasks still running after this are stopped.
     /// Unset: --print and SDK mode run with background tasks off, so every
     /// tool call blocks until it finishes and a result means the work is
-    /// done, while --exit-on-done waits 600. 0 turns them off for ACP as
-    /// well. At most a week
+    /// done, while --exit-on-done waits 600. In ACP it is how long a prompt
+    /// stays open for them after its turn, 600 when unset, and tasks still
+    /// running after it keep running. 0 turns them off for ACP as well. At
+    /// most a week
     #[arg(
         long,
         value_name = "SECS",

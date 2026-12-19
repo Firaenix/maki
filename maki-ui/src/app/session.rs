@@ -13,7 +13,7 @@ use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::SessionHeader;
-use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
+use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, stored_end};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
@@ -217,12 +217,13 @@ impl App {
     /// Everything the session mirrors from live state, built field by field so
     /// a new `SessionMeta` field forces a decision here. Every frame calls it,
     /// so it stays cheap: an idle UI has an empty draft, queue and rule list,
-    /// and an empty `Vec` does not allocate.
+    /// and an empty `Vec` does not allocate. A background result is queued
+    /// only until the next run reads it.
     fn build_meta(&self) -> SessionMeta {
         let state = &self.state;
         let (draft, writers) = self.main_draft();
         let has_draft = !draft.is_empty();
-        SessionMeta {
+        let mut meta = SessionMeta {
             mode: Some(state.mode.into()),
             plan_path: state.plan.path().map(|p| p.to_string_lossy().into_owned()),
             plan_written: state.plan.is_ready(),
@@ -240,11 +241,20 @@ impl App {
             fast: state.fast_intent(),
             workflow: state.workflow,
             yolo: self.permissions.persisted_yolo(),
-            pending_background: self.live_mailbox().map_or_else(
-                || state.session.meta.pending_background.clone(),
-                SessionMailbox::unsettled,
-            ),
+            pending_background: Vec::new(),
+            background_notices: Vec::new(),
+        };
+        match self.live_mailbox() {
+            Some(mailbox) => mailbox.store_in(&mut meta),
+            None => {
+                let stored = &state.session.meta;
+                meta.pending_background
+                    .clone_from(&stored.pending_background);
+                meta.background_notices
+                    .clone_from(&stored.background_notices);
+            }
         }
+        meta
     }
 
     /// Mirrors every subagent tab into the session meta. Walks `chats`, not
@@ -432,7 +442,7 @@ impl App {
     /// this history, so no respawn follows and the restored queue must be
     /// flushed here.
     pub(crate) fn restore_resumed_session(&mut self) {
-        self.restore_lost_background();
+        self.restore_background();
         self.restore_display();
         self.rebadge_moves();
         self.flush_restored_queue();
@@ -441,15 +451,16 @@ impl App {
         }
     }
 
-    /// Receipts the stored session left unanswered come back as lost notices,
-    /// so the model stops waiting for them. Only for a session installed from
-    /// its stored copy: anywhere else the ids are this process's own. The
-    /// mailbox skips ids it still tracks, such as those a `/reload` already
-    /// reported lost when it shut the old Lua host down.
-    pub(crate) fn restore_lost_background(&self) {
+    /// Receipts the stored session left unanswered get their stored result
+    /// back, or a lost notice when none came in, so the model stops waiting
+    /// for them. Only for a session installed from its stored copy: anywhere
+    /// else the ids are this process's own. The mailbox skips ids it still
+    /// tracks, such as those a `/reload` already reported lost when it shut
+    /// the old Lua host down.
+    pub(crate) fn restore_background(&self) {
         if let Some(mailbox) = self.live_mailbox() {
             let session = &self.state.session;
-            mailbox.restore_lost(&session.meta.pending_background, session.messages());
+            mailbox.restore(&session.meta, session.messages());
         }
     }
 
@@ -457,12 +468,18 @@ impl App {
     /// each moved row and any tab it left get their ending back from the
     /// history they came from and the answers the mailbox still queues, see
     /// [`moved_outcomes`]. A `/reload` hands the mailbox over, so a result
-    /// that came in before it is still there. Only the main chat's receipts
-    /// are in the stored meta. A task still live here has no ending yet.
+    /// that came in before it is still there, and before an agent serves the
+    /// session the results it stored say the same. Only the main chat's
+    /// receipts are in the stored meta. A task still live here has no ending
+    /// yet.
     fn rebadge_moves(&mut self) {
         let session = &self.state.session;
         let mailbox = self.live_mailbox();
-        let queued_end = |id: &str| mailbox.and_then(|mailbox| mailbox.queued_end(id));
+        let queued_end = |id: &str| {
+            mailbox
+                .and_then(|mailbox| mailbox.queued_end(id))
+                .or_else(|| stored_end(&session.meta, id))
+        };
         let mut badges = Vec::new();
         for (idx, chat) in self.chats.iter().enumerate() {
             let (messages, pending) = if idx == MAIN_CHAT {
@@ -555,6 +572,7 @@ impl App {
             queued_messages: Vec::new(),
             yolo: self.permissions.persisted_yolo(),
             pending_background: Vec::new(),
+            background_notices: Vec::new(),
         };
         open
     }
@@ -640,6 +658,8 @@ impl App {
             // not come back as a lost notice.
             let mut pending = mem::take(&mut forked.meta.pending_background);
             pending.retain(|id| !drops_receipt(forked.messages(), entry.turn_index, id));
+            let notices = &mut forked.meta.background_notices;
+            notices.retain(|notice| pending.contains(&notice.task));
             forked.meta.pending_background = pending;
             // The agent restores its gauge from this, and the full size on a
             // short copy would auto compact it on its first prompt.

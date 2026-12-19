@@ -126,7 +126,7 @@ pub async fn run(
         relay,
         trust_mode,
         storage,
-        background: cli.background_wait().is_some(),
+        background: cli.background_wait(),
         host_prompt: cli.host_prompt(),
         commands: !cli.no_commands,
         stop: interrupt.stop(),

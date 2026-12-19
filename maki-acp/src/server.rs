@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::future;
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, AgentResponse, CancelNotification, CloseSessionRequest,
@@ -21,7 +23,8 @@ use color_eyre::eyre::Context;
 use futures::future::join_all;
 use maki_agent::command::{CustomCommand, discover_commands};
 use maki_agent::headless::{
-    self, BackgroundMode, InteractiveHandle, InteractiveParams, SessionInput, SessionStop,
+    self, BackgroundMode, InputSender, InteractiveHandle, InteractiveParams, SessionInput,
+    SessionStop, Unwoken,
 };
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::mcp::{self, McpHandle};
@@ -30,7 +33,7 @@ use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{
     LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, ToolRegistry, local_tool,
 };
-use maki_agent::types::AgentEvent;
+use maki_agent::types::{AgentEvent, DoneReason};
 use maki_agent::{
     AgentInput, AgentMode, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
     InputSource, McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker, SessionEndReason,
@@ -50,6 +53,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
@@ -136,6 +140,34 @@ struct Server {
     relay: Relay,
 }
 
+/// Keeps a `session/prompt` open past its turn, for as long as background
+/// work can still wake the model.
+struct Waker {
+    input_tx: InputSender,
+    /// How long past the prompt's own turn, woken turns included.
+    wait: Duration,
+}
+
+impl Waker {
+    /// Asks the session for the next wake. `None` when it is gone.
+    fn hold(&self, deadline: Instant) -> Option<oneshot::Receiver<Unwoken>> {
+        let (unwoken, held) = oneshot::channel();
+        let wake = SessionInput::Wake { deadline, unwoken };
+        self.input_tx.send_on(wake).ok().map(|()| held)
+    }
+}
+
+/// How the wait the pump holds ended. Pending while it holds none. An error
+/// is a wake: the run it opens says the rest.
+async fn unwoken(held: &mut Option<oneshot::Receiver<Unwoken>>) -> Option<Unwoken> {
+    let ended = match held {
+        Some(held) => held.await.ok(),
+        None => future::pending().await,
+    };
+    *held = None;
+    ended
+}
+
 /// What every session of the process shares, whatever folder it runs in.
 struct Settings {
     /// Sessions in this folder run in this process.
@@ -144,9 +176,10 @@ struct Settings {
     relay: bool,
     storage: StateDir,
     trust_mode: TrustMode,
-    /// `false` keeps every tool call blocking. Otherwise calls can move to the
-    /// background and their results ride the next prompt.
-    background: bool,
+    /// `None` keeps every tool call blocking. Otherwise calls can move to the
+    /// background, and a prompt stays open this long past its turn for their
+    /// results to wake the model. A later result rides the next prompt.
+    background: Option<Duration>,
     host_prompt: HostPrompt,
     commands: bool,
 }
@@ -731,16 +764,19 @@ async fn start_session(
         plugin_rules: Arc::clone(&stack.plugin_rules),
         project_config,
         local_tools,
-        // Results ride the next prompt. The client never asked for a turn,
-        // so nothing wakes one.
-        background: if settings.background {
-            BackgroundMode::Detached
-        } else {
-            BackgroundMode::Blocking
+        // The pump asks for each wake while a prompt is open. With none
+        // open the client asked for no turn, so results ride its next prompt.
+        background: match settings.background {
+            Some(_) => BackgroundMode::Detached,
+            None => BackgroundMode::Blocking,
         },
         stop,
     })
     .await;
+    let waker = settings.background.map(|wait| Waker {
+        input_tx: handle.input_tx.clone(),
+        wait,
+    });
     let sid = client_id(&handle.session_id);
     // Before the pump starts, so nothing the new run says lands inside the
     // history the client is still rebuilding.
@@ -756,6 +792,7 @@ async fn start_session(
         maki_storage::paths::home(),
         project_trusted,
         initial_cost,
+        waker,
     );
     let state = SessionState {
         handle,
@@ -1315,6 +1352,7 @@ fn start_event_pump(
     home: Option<PathBuf>,
     project_trusted: bool,
     initial_cost: Option<f64>,
+    waker: Option<Waker>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut cost = CostTally::starting_at(initial_cost);
@@ -1324,15 +1362,44 @@ fn start_event_pump(
         // sdk_mode does: the history holds these inputs anyway.
         let mut tool_inputs: HashMap<String, Value> = HashMap::new();
         let mut runs = RunTracker::default();
+        // Set from the end of a prompt's own turn until the prompt is
+        // answered. One deadline covers every turn woken meanwhile, so a
+        // chain of wakes cannot hold the prompt open for good.
+        let mut wait_until: Option<Instant> = None;
+        let mut held: Option<oneshot::Receiver<Unwoken>> = None;
 
-        while let Some(envelope) = events.next().await {
+        loop {
+            let envelope = tokio::select! {
+                biased;
+                ended = unwoken(&mut held) => {
+                    let stop = match ended {
+                        Some(Unwoken::Idle) => StopReason::EndTurn,
+                        Some(Unwoken::Cancelled) => StopReason::Cancelled,
+                        None => continue,
+                    };
+                    wait_until = None;
+                    if let Some(id) = finish_turn(&pending) {
+                        let resp = AgentResponse::PromptResponse(PromptResponse::new(stop));
+                        send(&out_tx, Response::<AgentResponse>::new(id, Ok(resp)));
+                    }
+                    continue;
+                }
+                envelope = events.next() => match envelope {
+                    Some(envelope) => envelope,
+                    None => break,
+                },
+            };
             let origin = runs.observe(&envelope);
             // A plugin's compaction answers no prompt and the client never
             // asked for it, so only its bill and its failure show. A run that
             // never announced itself is the session failing to start, which
-            // answers whatever the client asked.
+            // answers whatever the client asked. A turn woken while a prompt
+            // waits is part of that prompt.
             let requested = matches!(origin, Some(RunOrigin::Requested));
-            let answers_prompt = origin.is_none_or(|origin| origin.input().is_some());
+            let answers_prompt = match origin {
+                Some(RunOrigin::Woken { .. }) => wait_until.is_some(),
+                origin => origin.is_none_or(|origin| origin.input().is_some()),
+            };
             let Envelope {
                 event, subagent, ..
             } = envelope;
@@ -1422,6 +1489,7 @@ fn start_event_pump(
                     tool_inputs.clear();
                     cost.settle(totals.cost);
                     if answers_prompt {
+                        wait_until = None;
                         if let Some(id) = finish_turn(&pending) {
                             let mut error = if auth {
                                 AcpError::auth_required()
@@ -1447,7 +1515,25 @@ fn start_event_pump(
                 } => {
                     cost.settle(ledger);
                     tool_inputs.clear();
-                    if answers_prompt && let Some(id) = finish_turn(&pending) {
+                    if !answers_prompt {
+                        continue;
+                    }
+                    // A turn that ended by itself leaves the prompt open
+                    // while background work can still wake the model, and the
+                    // session answers at once when none can.
+                    if reason == DoneReason::EndTurn
+                        && let Some(waker) = &waker
+                        && pending.lock().unwrap().prompt.is_some()
+                    {
+                        let deadline =
+                            *wait_until.get_or_insert_with(|| Instant::now() + waker.wait);
+                        held = waker.hold(deadline);
+                        if held.is_some() {
+                            continue;
+                        }
+                    }
+                    wait_until = None;
+                    if let Some(id) = finish_turn(&pending) {
                         let resp = PromptResponse::new(translate::map_done_reason(reason));
                         send(
                             &out_tx,
@@ -1543,8 +1629,8 @@ mod tests {
     use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
     use maki_agent::tools::PermissionScopes;
     use maki_agent::{
-        CancelToken, DoneReason, EventSender, HostPrompt, InputId, MailboxError, RunTotals,
-        SessionMailbox, SubagentInfo, ToolStartEvent, TurnCompleteEvent,
+        CancelToken, DoneReason, EventSender, EventStreamGuard, HostPrompt, InputId, MailboxError,
+        RunTotals, SessionMailbox, SubagentInfo, ToolStartEvent, TurnCompleteEvent,
     };
     use maki_agent::{McpPromptInfo, McpSnapshot};
     use maki_config::project::TrustQuestion;
@@ -1990,7 +2076,7 @@ mod tests {
             relay: true,
             storage,
             trust_mode: TrustMode::Consult,
-            background: false,
+            background: None,
             host_prompt: HostPrompt::default(),
             commands: false,
         }
@@ -2085,7 +2171,19 @@ mod tests {
     /// These cover cost and transcript plumbing, not the trust-scoped wording
     /// of permission options.
     const PUMP_TRUSTED: bool = true;
-    async fn run_pump(srv: &Server, initial_cost: Option<f64>, feed: impl FnOnce(&EventSender)) {
+    const PROMPT_RUN: u64 = 0;
+    const HOLD_WAIT: Duration = Duration::from_secs(600);
+    const WAKE_ASKED: &str = "a prompt whose turn ended asks its session for the next wake";
+    const PROMPT_HELD: &str = "the prompt stays open while background work can wake the model";
+    const ONE_DEADLINE: &str = "every wake of one prompt waits on the same deadline";
+    const WOKEN_TURNS_STREAM: &str = "a turn woken while the prompt waits streams as part of it";
+    const ANSWERED_ASKS_NO_WAKE: &str = "an answered prompt asks for no wake";
+    const CANCEL_COVERS_WAKE: &str = "a cancel sent during the wait covers the held wake";
+    fn start_pump(
+        srv: &Server,
+        initial_cost: Option<f64>,
+        waker: Option<Waker>,
+    ) -> (EventStreamGuard, JoinHandle<()>) {
         let session = only_session(srv);
         let (guard, events) = maki_agent::event_stream();
         let pump = start_event_pump(
@@ -2097,9 +2195,14 @@ mod tests {
             None,
             PUMP_TRUSTED,
             initial_cost,
+            waker,
         );
-        let sender = guard.sender(0);
-        feed(&sender);
+        (guard, pump)
+    }
+
+    async fn run_pump(srv: &Server, initial_cost: Option<f64>, feed: impl FnOnce(&EventSender)) {
+        let (guard, pump) = start_pump(srv, initial_cost, None);
+        feed(&guard.sender(PROMPT_RUN));
         drop(guard);
         pump.await.unwrap();
     }
@@ -2529,6 +2632,226 @@ mod tests {
         assert_eq!(card["params"]["update"]["title"], TURN_ERROR);
         assert!(out_rx.is_empty(), "no prompt is answered");
         assert!(pending(&srv).lock().unwrap().prompt.is_some());
+    }
+
+    /// What a pump asked its session for: the input it rides, the deadline,
+    /// and where the session says how the wait ended.
+    struct AskedWake {
+        input: InputId,
+        deadline: Instant,
+        unwoken: oneshot::Sender<Unwoken>,
+    }
+
+    /// A session with an accepted prompt, on a pump that holds the prompt
+    /// open. The test has the session's end of every channel, so it ends
+    /// turns and answers wakes as the session would.
+    struct HeldPrompt {
+        srv: Server,
+        out_rx: UnboundedReceiver<Value>,
+        input_rx: UnboundedReceiver<(InputId, SessionInput)>,
+        cancel_rx: watch::Receiver<InputId>,
+        guard: EventStreamGuard,
+        pump: JoinHandle<()>,
+    }
+
+    impl HeldPrompt {
+        async fn start() -> Self {
+            let (mut srv, out_rx) = empty_server();
+            let FixtureSession {
+                state,
+                mut input_rx,
+                cancel_rx,
+                ..
+            } = fixture_session();
+            let waker = Waker {
+                input_tx: state.handle.input_tx.clone(),
+                wait: HOLD_WAIT,
+            };
+            let sid = install(&mut srv, state);
+            let (guard, pump) = start_pump(&srv, None, Some(waker));
+            handle_request(
+                &mut srv,
+                "session/prompt",
+                RequestId::Number(PROMPT_ID),
+                &prompt_request(&sid),
+                &fixture_settings(),
+            )
+            .await;
+            assert!(input_rx.try_recv().is_ok(), "{NAMED_SESSION_REACHED}");
+            Self {
+                srv,
+                out_rx,
+                input_rx,
+                cancel_rx,
+                guard,
+                pump,
+            }
+        }
+
+        /// Ends the prompt's own turn and takes the wake the pump asks for.
+        async fn end_turn(&mut self) -> AskedWake {
+            self.guard.sender(PROMPT_RUN).send(done_event()).unwrap();
+            self.asked_wake().await
+        }
+
+        async fn asked_wake(&mut self) -> AskedWake {
+            match self.input_rx.recv().await {
+                Some((input, SessionInput::Wake { deadline, unwoken })) => AskedWake {
+                    input,
+                    deadline,
+                    unwoken,
+                },
+                _ => panic!("{WAKE_ASKED}"),
+            }
+        }
+
+        /// One turn a wake opened, from its start to `ending`.
+        fn woken_turn(&self, run_id: u64, ending: AgentEvent) {
+            let woken = self.guard.sender(run_id);
+            let origin = RunOrigin::Woken {
+                text: String::new(),
+            };
+            woken.send(AgentEvent::RunStarted { origin }).unwrap();
+            woken
+                .send(AgentEvent::TextDelta {
+                    text: QUEUED_TEXT.to_owned(),
+                })
+                .unwrap();
+            woken.send(ending).unwrap();
+        }
+
+        /// Everything that reached the client by the time the pump ended.
+        async fn wire(mut self) -> Vec<Value> {
+            drop(self.guard);
+            self.pump.await.unwrap();
+            assert!(self.input_rx.try_recv().is_err(), "{ANSWERED_ASKS_NO_WAKE}");
+            drain(&mut self.out_rx)
+        }
+    }
+
+    fn assert_woken_text(chunks: &[Value], turns: usize) {
+        assert_eq!(chunks.len(), turns, "{WOKEN_TURNS_STREAM}");
+        for chunk in chunks {
+            assert_eq!(
+                chunk["params"]["update"]["content"]["text"], QUEUED_TEXT,
+                "{WOKEN_TURNS_STREAM}"
+            );
+        }
+    }
+
+    /// A prompt whose turn ended stays open while background work can wake
+    /// the model. Each woken turn streams as part of it, and the next wake
+    /// waits on the same deadline, so a chain of wakes cannot hold the prompt
+    /// open for good. The answer comes once the session has no wake left.
+    #[test_case(1 ; "one_wake")]
+    #[test_case(3 ; "a_chain_of_wakes")]
+    #[tokio::test]
+    async fn a_held_prompt_is_answered_after_the_turns_woken_meanwhile(wakes: u64) {
+        let mut held = HeldPrompt::start().await;
+        let mut asked = held.end_turn().await;
+        let deadline = asked.deadline;
+        for woken_run in 1..=wakes {
+            drop(asked.unwoken);
+            held.woken_turn(woken_run, done_event());
+            asked = held.asked_wake().await;
+            assert_eq!(asked.deadline, deadline, "{ONE_DEADLINE}");
+        }
+        assert!(
+            pending(&held.srv).lock().unwrap().prompt.is_some(),
+            "{PROMPT_HELD}"
+        );
+        asked.unwoken.send(Unwoken::Idle).unwrap();
+
+        let mut wire = held.wire().await;
+        let answer = wire.pop().expect(REQUEST_ANSWERED);
+        assert_eq!(answer["id"], PROMPT_ID);
+        assert_eq!(answer["result"]["stopReason"], STOP_END_TURN);
+        assert_woken_text(&wire, wakes as usize);
+    }
+
+    /// With no turn to wake, the session says how the wait ended and the
+    /// prompt is answered the same way: nothing left to wait for or a lapsed
+    /// deadline ends the turn, and a cancel cancels it.
+    #[test_case(Unwoken::Idle, STOP_END_TURN ; "idle")]
+    #[test_case(Unwoken::Cancelled, STOP_CANCELLED ; "cancelled")]
+    #[tokio::test]
+    async fn a_held_prompt_is_answered_as_its_wait_ended(ended: Unwoken, stop: &str) {
+        let mut held = HeldPrompt::start().await;
+        let asked = held.end_turn().await;
+        asked.unwoken.send(ended).unwrap();
+
+        let wire = held.wire().await;
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["id"], PROMPT_ID);
+        assert_eq!(wire[0]["result"]["stopReason"], stop);
+    }
+
+    /// The wake rides the prompt's own input, so the `session/cancel` a client
+    /// sends while its prompt waits reaches the wait.
+    #[tokio::test]
+    async fn a_cancel_during_the_wait_covers_the_held_wake() {
+        let mut held = HeldPrompt::start().await;
+        let asked = held.end_turn().await;
+        assert!(*held.cancel_rx.borrow() < asked.input, "{PROMPT_HELD}");
+
+        let cancel = cancel_notification(&only_sid(&held.srv));
+        handle_notification(&held.srv, "session/cancel", &cancel);
+
+        assert!(
+            *held.cancel_rx.borrow() >= asked.input,
+            "{CANCEL_COVERS_WAKE}"
+        );
+    }
+
+    /// A woken turn that does not end by itself ends the prompt with it, and
+    /// no wake is asked for after it.
+    #[test_case(false ; "cancelled")]
+    #[test_case(true ; "failed")]
+    #[tokio::test]
+    async fn a_woken_turn_cut_short_answers_the_held_prompt(failed: bool) {
+        let ending = if failed {
+            AgentEvent::Error {
+                message: TURN_ERROR.to_owned(),
+                auth: false,
+                totals: RunTotals::default(),
+            }
+        } else {
+            AgentEvent::Done {
+                usage: TokenUsage::default(),
+                cost: None,
+                list_cost: None,
+                context_size: 0,
+                context_window: CONTEXT_WINDOW,
+                num_turns: 1,
+                reason: DoneReason::Cancelled,
+            }
+        };
+        let mut held = HeldPrompt::start().await;
+        drop(held.end_turn().await.unwoken);
+        held.woken_turn(1, ending);
+
+        let mut wire = held.wire().await;
+        let answer = wire.pop().expect(REQUEST_ANSWERED);
+        assert_eq!(answer["id"], PROMPT_ID);
+        if failed {
+            assert_eq!(answer["error"]["message"], TURN_ERROR);
+        } else {
+            assert_eq!(answer["result"]["stopReason"], STOP_CANCELLED);
+        }
+        assert_woken_text(&wire, 1);
+    }
+
+    /// A session that is gone can wake nothing, so its prompt is answered at
+    /// the end of its turn.
+    #[tokio::test]
+    async fn a_prompt_is_not_held_for_a_session_that_ended() {
+        let mut held = HeldPrompt::start().await;
+        held.input_rx.close();
+        held.guard.sender(PROMPT_RUN).send(done_event()).unwrap();
+
+        let wire = held.wire().await;
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["result"]["stopReason"], STOP_END_TURN);
     }
 
     /// An accepted observation's line arrives as a finished card, in the order
@@ -3166,6 +3489,7 @@ mod tests {
             PathBuf::from(PUMP_CWD),
             None,
             PUMP_TRUSTED,
+            None,
             None,
         );
         srv.sessions.get_mut(&sid).expect(SESSION_INSTALLED).pump = AbortOnDropHandle::new(pump);

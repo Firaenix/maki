@@ -5,8 +5,11 @@ use arc_swap::ArcSwap;
 use maki_config::ModelPolicy;
 use maki_providers::{Message, RequestOptions, TaskAnswer, TaskEnd, TaskSettled, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::sessions::{SessionMeta, StoredNotice};
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::agent::default_instruction_files;
@@ -59,8 +62,9 @@ struct LiveSession {
 /// until the answer to it is in a run's history: [`Self::outstanding`] while
 /// the work runs, then the `settles` mark of its queued notice. A queued
 /// answer is not read yet, so it still counts. Whatever is unsettled when the
-/// process ends is what the session meta keeps, so a resumed model learns the
-/// result is lost instead of waiting for it.
+/// process ends is what the session meta keeps, with the answers already
+/// queued, so a resumed model reads each result that came in and learns the
+/// rest are lost instead of waiting for them.
 #[derive(Default)]
 struct Mailbox {
     pending: VecDeque<Message>,
@@ -287,6 +291,41 @@ fn observation(text: String, display: Option<&str>) -> Message {
     let mut message = Message::observation(text);
     message.display_text = display.and_then(notice_label);
     message
+}
+
+/// `None` for a notice that answers no receipt: nothing waits for it, so it
+/// dies with the process.
+fn stored_notice(notice: &Message) -> Option<StoredNotice> {
+    let task = notice.answered()?.task.clone();
+    serde_json::to_value(notice)
+        .inspect_err(|error| tracing::warn!(%error, task, "background notice not stored"))
+        .ok()
+        .map(|message| StoredNotice { task, message })
+}
+
+/// `None` for a notice this build cannot read, or one that answers another
+/// receipt than the one it is stored under. Its receipt is then reported lost.
+fn restored_notice(stored: &StoredNotice) -> Option<Message> {
+    Message::deserialize(&stored.message)
+        .inspect_err(|error| {
+            tracing::warn!(%error, task = stored.task, "stored background notice unreadable");
+        })
+        .ok()
+        .filter(|notice| {
+            notice
+                .answered()
+                .is_some_and(|answered| answered.task == stored.task)
+        })
+}
+
+/// How the result a stored session kept for `task` ended it. `None` when it
+/// kept none, and a resume then reports the task lost.
+pub fn stored_end(meta: &SessionMeta, task: &str) -> Option<TaskEnd> {
+    meta.background_notices
+        .iter()
+        .filter(|stored| stored.task == task)
+        .filter_map(restored_notice)
+        .find_map(|notice| notice.settles().map(|settled| settled.end))
 }
 
 fn settled(task: &str, end: TaskEnd) -> TaskSettled {
@@ -634,6 +673,44 @@ impl SessionMailbox {
         }
     }
 
+    /// Puts on `meta` what a session keeps of the mailbox between processes:
+    /// every unsettled receipt, and the answers already queued for them. One
+    /// lock reads both, so a result landing meanwhile cannot leave its receipt
+    /// looking unanswered.
+    pub fn store_in(&self, meta: &mut SessionMeta) {
+        let mailbox = lock(&self.live.mailbox);
+        meta.pending_background = mailbox.unsettled().cloned().collect();
+        meta.background_notices = mailbox.pending.iter().filter_map(stored_notice).collect();
+    }
+
+    /// What a stored session kept of its mailbox. A result that came in
+    /// before its process ended is queued again as it was, quietly, so the
+    /// next run reads the real answer once. Every other receipt goes to
+    /// [`Self::restore_lost`]. A receipt this mailbox already holds unsettled
+    /// is skipped, so restoring twice answers nothing twice, and so is a
+    /// notice for a receipt the meta no longer lists, like one a fork dropped.
+    pub fn restore(&self, meta: &SessionMeta, history: &[Message]) {
+        self.change(|state| {
+            let held: Vec<String> = state.unsettled().cloned().collect();
+            let restored = meta
+                .background_notices
+                .iter()
+                .filter(|stored| meta.pending_background.contains(&stored.task))
+                .filter(|stored| !held.contains(&stored.task))
+                .filter_map(restored_notice);
+            for notice in restored {
+                state.push(notice, false);
+            }
+        });
+        self.restore_lost(&meta.pending_background, history);
+    }
+
+    /// Resolves on the next change to the mailbox. It listens from the call
+    /// on, so a change made before the first poll still counts.
+    pub fn changed(&self) -> Notified<'_> {
+        self.live.changed.notified()
+    }
+
     /// The receipts a stored session left unsettled, each answered with a
     /// quiet notice that its result is lost. One this process still tracks is
     /// skipped: its work runs here, or [`Self::lose`] already answered it.
@@ -643,7 +720,7 @@ impl SessionMailbox {
     /// name and picks up the summary when the plugin answers. A host that
     /// goes away first answers with the tool name, so no task waits on a dead
     /// host.
-    pub fn restore_lost(&self, ids: &[String], history: &[Message]) {
+    fn restore_lost(&self, ids: &[String], history: &[Message]) {
         let late = self.change(|state| {
             let mut late = Vec::new();
             for id in ids {
@@ -1023,6 +1100,9 @@ mod tests {
     const SUMMARY: &str = "Run the (slow) tests: all of them";
     const LOST_IS_QUIET: &str = "a lost notice must not wake";
     const QUIET_NOTICE: &str = "quiet";
+    const RESTORED_IS_QUIET: &str = "a restored notice must not wake";
+    const RESTORED_STAYS_STORED: &str = "a restored result no run read yet must be stored again";
+    const RESULT_READ_ONCE: &str = "a stored result must reach the model once, as it was";
 
     fn result(wake: bool) -> Option<BackgroundNotice<'static>> {
         Some(BackgroundNotice {
@@ -1181,6 +1261,103 @@ mod tests {
         assert!(text(&lost[0]).contains(OTHER_TASK_ID));
         assert!(text(&lost[0]).ends_with(LOST_NOTICE_BODY));
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
+    }
+
+    fn stored_meta(mailbox: &SessionMailbox) -> SessionMeta {
+        let mut meta = SessionMeta::default();
+        mailbox.store_in(&mut meta);
+        meta
+    }
+
+    fn settle_waking(mailbox: &SessionMailbox) {
+        mailbox.track(TASK_ID);
+        mailbox.settle(TASK_ID, result(true));
+    }
+
+    /// The process that ran the task ended before a run read its result. The
+    /// next process reads that result, not a lost notice, and once a run has
+    /// it nothing is left to store for the process after.
+    #[test]
+    fn a_stored_result_is_restored_once_as_it_was() {
+        let finished = SessionMailbox::register(MakiId::generate());
+        settle_waking(&finished);
+        let meta = stored_meta(&finished);
+        let queued = finished.drain();
+
+        let resumed = SessionMailbox::register(MakiId::generate());
+        resumed.restore(&meta, &[]);
+        resumed.restore(&meta, &[]);
+
+        assert_eq!(stored_meta(&resumed), meta, "{RESTORED_STAYS_STORED}");
+        assert!(resumed.claim_wake().is_empty(), "{RESTORED_IS_QUIET}");
+        assert_eq!(resumed.drain(), queued, "{RESULT_READ_ONCE}");
+        assert_eq!(
+            stored_meta(&resumed),
+            SessionMeta::default(),
+            "{RESULT_READ_ONCE}"
+        );
+    }
+
+    fn report_part(mailbox: &SessionMailbox) {
+        mailbox.track(TASK_ID);
+        mailbox.report_part(TASK_ID, result(true).unwrap());
+    }
+
+    /// A session no agent serves yet still shows how its stored results
+    /// ended, and a task with no whole result stored has no ending to show.
+    #[test_case(settle_waking, Some(TaskEnd::Finished) ; "a_stored_result")]
+    #[test_case(report_part, None ; "only_a_part")]
+    #[test_case(|mailbox| { mailbox.track(TASK_ID); }, None ; "still_running")]
+    fn stored_end_is_how_the_stored_result_ended_its_task(
+        leave: fn(&SessionMailbox),
+        expected: Option<TaskEnd>,
+    ) {
+        let exited = SessionMailbox::register(MakiId::generate());
+        leave(&exited);
+
+        assert_eq!(stored_end(&stored_meta(&exited), TASK_ID), expected);
+    }
+
+    fn drop_receipt(meta: &mut SessionMeta) {
+        meta.pending_background.clear();
+    }
+
+    fn garble_result(meta: &mut SessionMeta) {
+        meta.background_notices[0].message = serde_json::Value::Null;
+    }
+
+    fn misfile_result(meta: &mut SessionMeta) {
+        meta.pending_background.push(OTHER_TASK_ID.into());
+        meta.background_notices[0].task = OTHER_TASK_ID.into();
+    }
+
+    /// Only work with no result to read is reported lost, each receipt once.
+    #[test_case(|mailbox| { mailbox.track(TASK_ID); }, |_| {}, &[Some(TaskEnd::Lost)] ; "still_running")]
+    #[test_case(report_part, |_| {}, &[None, Some(TaskEnd::Lost)] ; "reported_only_a_part")]
+    #[test_case(settle_waking, garble_result, &[Some(TaskEnd::Lost)] ; "an_unreadable_result")]
+    #[test_case(settle_waking, misfile_result, &[Some(TaskEnd::Lost), Some(TaskEnd::Lost)] ; "a_result_filed_under_another_receipt")]
+    #[test_case(settle_waking, drop_receipt, &[] ; "a_receipt_a_fork_dropped")]
+    fn a_receipt_with_no_stored_result_is_restored_as_lost(
+        leave: fn(&SessionMailbox),
+        edit: fn(&mut SessionMeta),
+        ends: &[Option<TaskEnd>],
+    ) {
+        let exited = SessionMailbox::register(MakiId::generate());
+        leave(&exited);
+        let mut meta = stored_meta(&exited);
+        edit(&mut meta);
+
+        let resumed = SessionMailbox::register(MakiId::generate());
+        resumed.restore(&meta, &[]);
+        resumed.restore(&meta, &[]);
+
+        assert!(resumed.claim_wake().is_empty(), "{RESTORED_IS_QUIET}");
+        let restored: Vec<Option<TaskEnd>> = resumed
+            .drain()
+            .iter()
+            .map(|notice| notice.settles().map(|settled| settled.end))
+            .collect();
+        assert_eq!(restored, ends);
     }
 
     #[test]

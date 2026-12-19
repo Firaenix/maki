@@ -5194,7 +5194,7 @@ fn restore_resumed_session_queues_lost_notices_the_meta_keeps_until_drained() {
     app.state.session_mut().meta.pending_background = vec![LOST_ID.into()];
 
     app.restore_resumed_session();
-    app.restore_lost_background();
+    app.restore_background();
     app.checkpoint();
     assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
 

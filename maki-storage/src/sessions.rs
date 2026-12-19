@@ -441,10 +441,24 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yolo: Option<bool>,
     /// Background tasks the model holds a receipt for and has not read the
-    /// result of. Whatever is left here on resume died with the process that
-    /// ran it, and the model is told so instead of waiting forever.
+    /// result of. One left here on resume with no notice in
+    /// [`Self::background_notices`] died with the process that ran it, and
+    /// the model is told so instead of waiting forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_background: Vec<String>,
+    /// The results that came in for [`Self::pending_background`] and no run
+    /// read yet, oldest first. A resume hands them to the model as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_notices: Vec<StoredNotice>,
+}
+
+/// A background notice as a session keeps it between processes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredNotice {
+    /// The receipt it answers, in full or in part.
+    pub task: String,
+    /// The notice as the transcript would store it.
+    pub message: Value,
 }
 
 /// Messages plus the token of the run they belong to. Comparing tokens tells

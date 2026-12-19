@@ -11,6 +11,7 @@ pub use router::RELAYED_ENV;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use maki_agent::permissions::PluginRuleStore;
@@ -64,10 +65,11 @@ pub struct AcpParams {
     /// makes it [`TrustMode::Session`], which covers every cwd the client picks.
     pub trust_mode: TrustMode,
     pub storage: StateDir,
-    /// `false` keeps every tool call blocking. Otherwise calls can move to the
-    /// background and their results ride the next prompt. The server is long
-    /// lived, so it never waits for them: closing the session stops them.
-    pub background: bool,
+    /// `None` keeps every tool call blocking. Otherwise calls can move to the
+    /// background, and a prompt stays open this long past its turn for their
+    /// results to wake the model. A later result rides the next prompt. The
+    /// server is long lived, so closing the session stops them.
+    pub background: Option<Duration>,
     pub host_prompt: HostPrompt,
     /// `false` (`--no-commands`) skips custom command discovery, so only
     /// `/compact` and MCP prompts are advertised.
