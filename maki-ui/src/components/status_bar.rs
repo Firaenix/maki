@@ -331,6 +331,14 @@ impl StatusBar {
         match ctx.status {
             Status::Error { message: e, .. } => {
                 left_spans.push(Span::styled(format!(" {e}"), theme::current().error));
+                if ctx.restricted {
+                    right_spans.push(render_safety_badge(
+                        StatusBarBuiltin::Restricted,
+                        restricted_item,
+                        theme::current().status_dim,
+                    ));
+                    right_spans.push(Span::raw(" "));
+                }
                 if ctx.yolo {
                     right_spans.push(render_safety_badge(
                         StatusBarBuiltin::Yolo,
@@ -1895,15 +1903,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plugin_layout_keeps_host_error_spinner_and_yolo_icon() {
+    #[test_case(true, false ; "restricted")]
+    #[test_case(false, true ; "yolo")]
+    #[test_case(true, true ; "both_badges")]
+    fn plugin_layout_keeps_error_and_active_safety_icons(restricted: bool, yolo: bool) {
         let layout = responsive_test_layout();
         let bar = StatusBar::new(FLASH_TTL);
         let status = Status::Error {
             message: "boom".into(),
             since: Instant::now(),
         };
-        let mut ctx = context(&status, None, false, true);
+        let mut ctx = context(&status, None, false, yolo);
+        ctx.restricted = restricted;
         ctx.mode_label = MODE_BUILD_TEXT.into();
         ctx.auto_scroll = false;
         ctx.motion.working = true;
@@ -1912,7 +1923,8 @@ mod tests {
         let text = draw_bar_width(&bar, &ctx, COMPACT_BAR_WIDTH);
         assert!(text.contains("boom"), "{text:?}");
         assert!(text.contains(TEST_PAUSED_ICON), "{text:?}");
-        assert!(text.contains(TEST_YOLO_ICON), "{text:?}");
+        assert_eq!(text.contains(TEST_RESTRICTED_ICON), restricted, "{text:?}");
+        assert_eq!(text.contains(TEST_YOLO_ICON), yolo, "{text:?}");
     }
 
     #[test]

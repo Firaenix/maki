@@ -132,7 +132,7 @@ impl HintStore {
             (true, Some(_)) => {
                 self.hints.remove(&(plugin, session));
             }
-            (true, None) => self.clear_plugin(&plugin),
+            (true, None) => self.clear_hints(&plugin),
         }
     }
 
@@ -192,10 +192,13 @@ impl HintStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
+    fn clear_hints(&mut self, plugin: &str) {
         self.hints.retain(|(owner, _), _| owner.as_ref() != plugin);
-        self.segments
-            .retain(|(owner, _), _| owner.as_ref() != plugin);
+    }
+
+    pub fn clear_plugin(&mut self, plugin: &str) {
+        self.clear_hints(plugin);
+        self.remove_segments(plugin);
         self.clear_status_bar(plugin);
     }
 
@@ -2933,6 +2936,26 @@ mod tests {
                 .snapshot_segments()
                 .is_empty()
         );
+    }
+
+    #[test_case("nil" ; "nil_hint")]
+    #[test_case("{}" ; "empty_hint")]
+    fn clearing_status_hints_preserves_the_package_layout(clear: &str) {
+        let (writer, reader) = HintWriter::new();
+        let lua = lua_with_ui(None);
+        lua.set_app_data(HintStore::new());
+        lua.set_app_data(writer);
+        lua.load("ui.status_bar({ tiers = { { min_width = 0, left = { 'mode' } } } })")
+            .exec()
+            .unwrap();
+        let layout = reader.load_full().status_bar.clone().unwrap();
+
+        lua.load(format!("ui.set_status_hint({clear})"))
+            .exec()
+            .unwrap();
+
+        let after = reader.load_full();
+        assert!(Arc::ptr_eq(after.status_bar.as_ref().unwrap(), &layout));
     }
 
     #[test]
