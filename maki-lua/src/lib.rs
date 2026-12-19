@@ -33,6 +33,10 @@ pub use api::tool::{INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, PERMISSI
 pub use api::ui::marks::{
     Decoration, InputRule, InputRulesReader, Mark, PatternRule, Reveal, VirtTextPos,
 };
+pub use api::ui::status_bar::{
+    ModeIcons, StatusBarBuiltin, StatusBarFormat, StatusBarItem, StatusBarItemKind,
+    StatusBarLayout, StatusBarTier, default_cost_precision,
+};
 pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, SyntaxRule};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
@@ -77,6 +81,7 @@ pub mod test_support {
     pub use crate::api::autocmd::content_omitted_message;
     pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
+    use crate::api::ui::status_bar::StatusBarLayout;
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
         SegmentEntry,
@@ -198,7 +203,16 @@ pub mod test_support {
 
     impl HintWriterHandle {
         pub fn publish(&self, entries: HintEntries, segments: Vec<SegmentEntry>) {
-            self.0.publish(entries, segments);
+            self.0.publish(entries, segments, None);
+        }
+
+        pub fn publish_with_status_bar(
+            &self,
+            entries: HintEntries,
+            segments: Vec<SegmentEntry>,
+            status_bar: Option<Arc<StatusBarLayout>>,
+        ) {
+            self.0.publish(entries, segments, status_bar);
         }
     }
 

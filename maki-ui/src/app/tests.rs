@@ -58,7 +58,8 @@ use maki_lua::{
     InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
     LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
     Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Split, StatusBarBuiltin, StatusBarFormat, StatusBarItem, StatusBarItemKind, StatusBarLayout,
+    StatusBarTier, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -3442,6 +3443,80 @@ fn session_segment_shows_only_in_its_tab(own: bool) {
     let _ = app.tick();
 
     assert_eq!(rendered(&mut app).contains(SEGMENT_TEXT), own);
+}
+
+const CUSTOM_BAR_MARKER: &str = "BAR-OK";
+
+#[test]
+fn plugin_status_bar_layout_reaches_the_screen_and_resets() {
+    let (mut app, plugin) = app_with_hints();
+    let layout = StatusBarLayout {
+        plugin: Arc::from(HINT_PLUGIN),
+        separator: " | ".into(),
+        truncate_prefix: "…".into(),
+        tiers: vec![StatusBarTier {
+            min_width: 0,
+            separator: None,
+            left: vec![
+                StatusBarItem {
+                    kind: StatusBarItemKind::Builtin(StatusBarBuiltin::Mode),
+                    icon: None,
+                    mode_icons: Default::default(),
+                    style: None,
+                    format: StatusBarFormat::Short,
+                    max_width: None,
+                    min_width: None,
+                    prefix: None,
+                    suffix: None,
+                    sep: None,
+                    precision: None,
+                    strip_provider: false,
+                },
+                StatusBarItem {
+                    kind: StatusBarItemKind::Literal(CUSTOM_BAR_MARKER.into()),
+                    icon: None,
+                    mode_icons: Default::default(),
+                    style: None,
+                    format: StatusBarFormat::Default,
+                    max_width: None,
+                    min_width: None,
+                    prefix: None,
+                    suffix: None,
+                    sep: None,
+                    precision: None,
+                    strip_provider: false,
+                },
+            ],
+            right: vec![StatusBarItem {
+                kind: StatusBarItemKind::Builtin(StatusBarBuiltin::Context),
+                icon: None,
+                mode_icons: Default::default(),
+                style: None,
+                format: StatusBarFormat::Percent,
+                max_width: None,
+                min_width: None,
+                prefix: None,
+                suffix: None,
+                sep: None,
+                precision: None,
+                strip_provider: false,
+            }],
+        }],
+    };
+    plugin.publish_with_status_bar(Vec::new(), Vec::new(), Some(Arc::new(layout)));
+
+    assert!(
+        !rendered(&mut app).contains(CUSTOM_BAR_MARKER),
+        "a layout no poller has seen must not be on screen"
+    );
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    let with_layout = rendered(&mut app);
+    assert!(with_layout.contains(CUSTOM_BAR_MARKER), "{with_layout}");
+
+    plugin.publish_with_status_bar(Vec::new(), Vec::new(), None);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    let reset = rendered(&mut app);
+    assert!(!reset.contains(CUSTOM_BAR_MARKER), "{reset}");
 }
 
 const RENDERED_WIDTH: u16 = 80;
