@@ -500,7 +500,10 @@ impl McpSnapshotReader {
     }
 
     pub fn command_snapshot(&self) -> Arc<McpSnapshot> {
-        let mut snapshot = self.load_full();
+        self.with_cached_skills(self.load_full())
+    }
+
+    pub fn with_cached_skills(&self, mut snapshot: Arc<McpSnapshot>) -> Arc<McpSnapshot> {
         for skill in self.cached_skills.iter() {
             if snapshot
                 .infos

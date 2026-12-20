@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand, skill_slash_names};
-use maki_agent::{McpPromptInfo, McpSkillInfo, McpSnapshotReader};
+use maki_agent::{McpPromptInfo, McpSkillInfo, McpSnapshot, McpSnapshotReader};
 use maki_lua::{
-    LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT, TextEdit,
+    LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, Missing, Permission, PluginReach,
+    SENDS_PROMPT, TextEdit,
 };
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
@@ -24,6 +25,7 @@ use crate::components::lua_float::caret_rect;
 use crate::components::modal::BORDER;
 use crate::components::scrollbar::render_vertical_scrollbar;
 use crate::components::{CHEVRON, hint_footer};
+use crate::repaint::{Dirty, Watch};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -293,12 +295,10 @@ pub struct CommandPalette {
     filtered: Vec<Match>,
     custom: Arc<[CustomCommand]>,
     mcp_reader: McpSnapshotReader,
-    mcp_prompts: Vec<McpPromptInfo>,
-    mcp_skills: Vec<McpSkillInfo>,
-    mcp_generation: u64,
+    mcp_live: Watch<McpSnapshot>,
+    mcp: Arc<McpSnapshot>,
     lua_reader: LuaCommandReader,
-    lua_commands: Vec<LuaCommandInfo>,
-    lua_generation: u64,
+    lua: Watch<LuaCommandSnapshot>,
     nucleo: Nucleo<CommandItem>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -346,16 +346,10 @@ impl CommandPalette {
         mcp_reader: McpSnapshotReader,
         lua_reader: LuaCommandReader,
     ) -> Self {
-        let snap = mcp_reader.command_snapshot();
-        let mcp_generation = snap.generation;
-        let prompts = snap.prompts.clone();
-        let skills = snap.skills.clone();
-
-        let lua_snap = lua_reader.load();
-        let lua_generation = lua_snap.generation;
-        let lua_commands = lua_snap.commands.clone();
-
-        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &skills, &lua_commands);
+        let live = mcp_reader.load_full();
+        let mcp = mcp_reader.with_cached_skills(Arc::clone(&live));
+        let lua = Arc::clone(&lua_reader.load());
+        let nucleo = Self::build_nucleo(&custom_commands, &mcp.prompts, &mcp.skills, &lua.commands);
         Self {
             synced: None,
             tracking: false,
@@ -365,12 +359,10 @@ impl CommandPalette {
             filtered: Vec::new(),
             custom: custom_commands,
             mcp_reader,
-            mcp_prompts: prompts,
-            mcp_skills: skills,
-            mcp_generation,
+            mcp_live: Watch::seeded(live),
+            mcp,
             lua_reader,
-            lua_commands,
-            lua_generation,
+            lua: Watch::seeded(lua),
             nucleo,
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
@@ -526,15 +518,41 @@ impl CommandPalette {
         self.selected = self.filtered.len();
     }
 
+    pub fn refresh(&mut self, input: &TextBuffer) -> Dirty {
+        let live = self.mcp_reader.load_full();
+        let lua_changed = self.lua.poll(Arc::clone(&self.lua_reader.load()));
+        if self.mcp_live.poll(Arc::clone(&live)) == Dirty::YES {
+            self.mcp = self.mcp_reader.with_cached_skills(live);
+        } else if lua_changed == Dirty::NO {
+            return Dirty::NO;
+        }
+        self.nucleo = Self::build_nucleo(
+            &self.custom,
+            &self.mcp.prompts,
+            &self.mcp.skills,
+            self.lua_commands(),
+        );
+        if !self.tracking {
+            return Dirty::NO;
+        }
+        let was_open = self.is_open();
+        let selected = self.filtered.get(self.selected).map(|m| m.name.clone());
+        let position = self.synced.take();
+        self.follow(input);
+        if position == self.synced
+            && let Some(name) = selected
+            && let Some(index) = self.filtered.iter().position(|m| m.name == name)
+        {
+            self.selected = index;
+        }
+        Dirty::from(was_open || self.is_open())
+    }
+
     fn follow(&mut self, input: &TextBuffer) {
         let value = input.value();
         let cursor = input.selection().is_none().then(|| input.cursor_byte());
         let position = (input.version(), cursor);
-        if self.synced == Some(position)
-            && (!self.tracking
-                || (self.mcp_reader.load().generation == self.mcp_generation
-                    && self.lua_reader.load().generation == self.lua_generation))
-        {
+        if self.synced == Some(position) {
             return;
         }
         self.synced = Some(position);
@@ -548,23 +566,6 @@ impl CommandPalette {
     }
 
     fn sync(&mut self, input: &str) {
-        let lua_snap = self.lua_reader.load();
-        if self.mcp_reader.load().generation != self.mcp_generation
-            || lua_snap.generation != self.lua_generation
-        {
-            let mcp_snap = self.mcp_reader.command_snapshot();
-            self.mcp_generation = mcp_snap.generation;
-            self.mcp_prompts = mcp_snap.prompts.clone();
-            self.mcp_skills = mcp_snap.skills.clone();
-            self.lua_generation = lua_snap.generation;
-            self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Self::build_nucleo(
-                &self.custom,
-                &self.mcp_prompts,
-                &self.mcp_skills,
-                &self.lua_commands,
-            );
-        }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
             self.close();
             return;
@@ -714,9 +715,9 @@ impl CommandPalette {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).takes_args(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).takes_args(),
+            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp.prompts[i]).takes_args(),
             CommandType::McpSkill(_) => true,
-            CommandType::Lua(i) => self.lua_commands[i].max_args > 0,
+            CommandType::Lua(i) => self.lua_commands()[i].max_args > 0,
         }
     }
 
@@ -724,9 +725,9 @@ impl CommandPalette {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.description,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).description(),
-            CommandType::McpSkill(i) => &self.mcp_skills[i].description,
-            CommandType::Lua(i) => &self.lua_commands[i].description,
+            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp.prompts[i]).description(),
+            CommandType::McpSkill(i) => &self.mcp.skills[i].description,
+            CommandType::Lua(i) => &self.lua_commands()[i].description,
         }
     }
 
@@ -752,9 +753,9 @@ impl CommandPalette {
     fn find_item(&self, name: &str) -> Option<CommandItem> {
         Self::items(
             &self.custom,
-            &self.mcp_prompts,
-            &self.mcp_skills,
-            &self.lua_commands,
+            &self.mcp.prompts,
+            &self.mcp.skills,
+            self.lua_commands(),
         )
         .into_iter()
         .find(|item| item.name.eq_ignore_ascii_case(name))
@@ -780,7 +781,7 @@ impl CommandPalette {
             }
             CommandType::Lua(i) => {
                 return caller
-                    .first_missing(&self.lua_commands[i].reach)
+                    .first_missing(&self.lua_commands()[i].reach)
                     .map(|missing| missing.refusal(&item.name));
             }
         };
@@ -796,27 +797,27 @@ impl CommandPalette {
 
     pub fn find_mcp_prompt(&self, slash_name: &str) -> Option<&McpPromptInfo> {
         let name = slash_name.strip_prefix('/')?;
-        self.mcp_prompts.iter().find(|p| p.display_name == name)
+        self.mcp.prompts.iter().find(|p| p.display_name == name)
     }
 
     pub fn find_mcp_skill(&self, slash_name: &str) -> Option<&McpSkillInfo> {
         Self::skill_slash_names(
             &self.custom,
-            &self.mcp_prompts,
-            &self.mcp_skills,
-            &self.lua_commands,
+            &self.mcp.prompts,
+            &self.mcp.skills,
+            self.lua_commands(),
         )
         .into_iter()
         .find(|(_, name)| name.eq_ignore_ascii_case(slash_name))
-        .map(|(i, _)| &self.mcp_skills[i])
+        .map(|(i, _)| &self.mcp.skills[i])
     }
 
     pub fn find_lua_command(&self, name: &str) -> Option<&LuaCommandInfo> {
-        self.lua_commands.iter().find(|c| c.name.as_ref() == name)
+        self.lua_commands().iter().find(|c| c.name.as_ref() == name)
     }
 
     pub fn lua_commands(&self) -> &[LuaCommandInfo] {
-        &self.lua_commands
+        self.lua.get().map_or(&[], |s| &s.commands)
     }
 
     pub fn view(
@@ -974,8 +975,9 @@ fn highlighted_spans<'a>(
 mod tests {
     use super::*;
     use crate::components::key;
+    use crate::repaint::expect::{OWED, QUIET};
+    use maki_agent::McpPromptArg;
     use maki_agent::command::COMPACT_NAME;
-    use maki_agent::{McpPromptArg, McpSnapshot};
     use maki_lua::PluginPermissions;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1280,7 +1282,8 @@ mod tests {
         let reader = sample_prompts();
         let mut p = CommandPalette::new(Arc::from([]), reader, LuaCommandReader::empty());
 
-        p.sync("/");
+        let input = TextBuffer::new("/".into());
+        assert!(p.is_active(&input));
         let initial_count = p
             .filtered
             .iter()
@@ -1302,7 +1305,8 @@ mod tests {
         });
 
         p.mcp_reader = updated_reader;
-        p.sync("/");
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
+        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
 
         let updated_count = p
             .filtered
@@ -1322,7 +1326,7 @@ mod tests {
             .expect("Should have at least one MCP prompt");
         match &prompt.command_type {
             CommandType::McpPrompt(i) => {
-                assert_eq!(p.mcp_prompts[*i].display_name, "myserver:new-prompt");
+                assert_eq!(p.mcp.prompts[*i].display_name, "myserver:new-prompt");
             }
             _ => panic!("Should have MCP prompt"),
         }
@@ -1483,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn lua_commands_update_on_generation_change() {
+    fn lua_commands_update_on_publish() {
         let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
         writer.publish(vec![LuaCommandInfo {
             name: Arc::from("/old"),
@@ -1493,7 +1497,8 @@ mod tests {
             max_args: 0,
         }]);
         let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-        p.sync("/");
+        let input = TextBuffer::new("/".into());
+        assert!(p.is_active(&input));
         let initial_lua = p
             .filtered
             .iter()
@@ -1517,7 +1522,7 @@ mod tests {
                 max_args: 0,
             },
         ]);
-        p.sync("/");
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
         let updated_lua = p
             .filtered
             .iter()
@@ -1553,6 +1558,8 @@ mod tests {
         input.move_to_end();
         assert!(!p.is_active(&input));
         p.mcp_reader = skill_snapshot(1);
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
+        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
         assert_eq!(p.enter_target(&input).as_deref(), Some("/orchestrate"));
         assert!(matches!(
             p.filtered[0].command_type,
@@ -1560,6 +1567,7 @@ mod tests {
         ));
         p.handle_key(key(KeyCode::Esc), &input);
         p.mcp_reader = skill_snapshot(2);
+        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
         assert!(!p.is_active(&input));
     }
 
@@ -1605,11 +1613,48 @@ mod tests {
         assert!(palette.find_lua_command("/deploy").is_none());
         writer.publish(sample_lua_commands().load().commands.clone());
         draw(&mut palette);
+        assert!(palette.find_lua_command("/deploy").is_none());
+        assert_eq!(palette.refresh(&input), Dirty::YES, "{OWED}");
+        draw(&mut palette);
         assert!(palette.filtered.iter().any(|item| item.name == "/deploy"));
         palette.handle_key(key(KeyCode::Esc), &input);
         writer.publish(Vec::new());
+        assert_eq!(palette.refresh(&input), Dirty::NO, "{QUIET}");
         draw(&mut palette);
         assert!(!palette.is_open());
+    }
+
+    #[test_case("/" ; "leading")]
+    #[test_case("draft /" ; "inline")]
+    fn mcp_prompts_arriving_above_the_selected_command_keep_it_highlighted(draft: &str) {
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), sample_lua_commands());
+        let mut input = TextBuffer::new(draft.into());
+        input.move_to_end();
+        p.handle_key(key(KeyCode::Up), &input);
+        let selected = p.enter_target(&input).unwrap();
+
+        p.mcp_reader = sample_prompts();
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
+        assert_eq!(p.enter_target(&input), Some(selected));
+    }
+
+    #[test_case("/hel" ; "leading")]
+    #[test_case("draft /hel" ; "inline")]
+    fn enter_uses_the_checked_target_even_if_lua_publishes_an_exact_match(draft: &str) {
+        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
+        let mut input = TextBuffer::new(draft.into());
+        input.move_to_end();
+        let checked = p.enter_target(&input).unwrap();
+        assert_eq!(checked, "/help");
+
+        let mut command = sample_lua_commands().load().commands[0].clone();
+        command.name = "/hel".into();
+        writer.publish(vec![command]);
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Enter), &input),
+            CommandAction::Execute(cmd) | CommandAction::Inline(_, Some(cmd)) if cmd.name == checked
+        ));
     }
 
     #[test]
